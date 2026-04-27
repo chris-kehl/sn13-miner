@@ -1,0 +1,12 @@
+#!/bin/bash
+# data_clawd — SN13 Bittensor miner startup script (Hetzner VPS)
+export PYTHONPATH=$HOME/data-universe
+cd $HOME/data-universe
+set -a && source .env && set +a
+exec python3 neurons/miner.py \
+  --wallet.name validator \
+  --wallet.hotkey default \
+  --netuid 13 \
+  --logging.info \
+  --neuron.database_name $HOME/sn13-miner/SqliteMinerStorage.sqlite \
+  --miner_upload_state_file $HOME/sn13-miner/state_file.json

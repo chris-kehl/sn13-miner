@@ -1,0 +1,371 @@
+"""
+data_clawd — SN13 Miner Monitor & Auto-Improvement Agent
+Runs every 30 minutes via cron. Reads metagraph for scores, parses logs for
+validator feedback, updates scraping config to maximize rewards.
+"""
+
+import sys
+import os
+import json
+import re
+import datetime as dt
+import subprocess
+from pathlib import Path
+from collections import Counter, defaultdict
+
+sys.path.insert(0, "/Users/chriskehl/data-universe")
+os.chdir("/Users/chriskehl/data-universe")
+
+import urllib.request
+import bittensor as bt
+
+# ── Config ────────────────────────────────────────────────────────────────────
+HOTKEY    = "5CFK5sbPBzge4m286TcXe5hm6jb23az2dwWAUtVxwPQHtrG5"
+NETUID    = 13
+DB_PATH   = "/Volumes/myDrive/AI/sn13-miner/SqliteMinerStorage.sqlite"
+LOG_PATH  = Path.home() / ".pm2/logs/sn13-miner-out.log"
+ERR_PATH  = Path.home() / ".pm2/logs/sn13-miner-error.log"
+CFG_PATH  = Path("/Users/chriskehl/data-universe/scraping/config/scraping_config.json")
+REPORT_DIR = Path("/Volumes/myDrive/AI/sn13-miner/reports")
+REPORT_DIR.mkdir(parents=True, exist_ok=True)
+
+# All desirability-1.0 Reddit labels
+HIGH_VALUE_REDDIT = [
+    "r/Bitcoin", "r/BitcoinCash", "r/Bittensor_", "r/Btc",
+    "r/Cryptocurrency", "r/Cryptomarkets", "r/worldnews", "r/politics",
+    "r/worldpolitics", "r/WallstreetBets", "r/EthereumClassic",
+    "r/Ethtrader", "r/Filecoin", "r/Monero", "r/Polkadot", "r/Solana",
+    "r/ethereum", "r/CryptoTechnology", "r/defi", "r/investing",
+    "r/stocks", "r/Economics", "r/geopolitics", "r/technology",
+    "r/artificial", "r/MachineLearning", "r/singularity",
+    "r/Superstonk", "r/CryptoCurrency",
+]
+
+# All desirability-1.0 X hashtags
+HIGH_VALUE_X = [
+    "#bitcoin", "#bitcoiner", "#bitcoinnews", "#btc", "#crypto",
+    "#defi", "#decentralizedfinance", "#tao", "#Israel", "#Ukraine",
+    "#Trump", "#Harris", "#macrocosmos", "#MacrocosmosAI",
+    "#bittensor", "#cryptocurrency", "#ethereum", "#solana",
+    "#web3", "#ai", "#artificialintelligence",
+]
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def log(msg: str):
+    ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}")
+
+
+def read_tail(path: Path, lines: int = 500) -> list[str]:
+    try:
+        result = subprocess.run(
+            ["tail", "-n", str(lines), str(path)],
+            capture_output=True, text=True
+        )
+        return result.stdout.splitlines()
+    except Exception:
+        return []
+
+
+def get_db_stats() -> dict:
+    try:
+        import sqlite3
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.execute("SELECT source, COUNT(*), SUM(contentSizeBytes) FROM DataEntity GROUP BY source")
+        rows = cur.fetchall()
+        conn.close()
+        source_map = {1: "Reddit", 2: "X/Twitter"}
+        return {source_map.get(r[0], f"Unknown({r[0]})"): {"count": r[1], "bytes": r[2]} for r in rows}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def get_metagraph_stats() -> dict:
+    try:
+        sub = bt.subtensor(network="finney")
+        meta = sub.metagraph(netuid=NETUID)
+        if HOTKEY in meta.hotkeys:
+            uid = meta.hotkeys.index(HOTKEY)
+            incentive = float(meta.I[uid])
+            stake     = float(meta.S[uid])
+            emission  = float(meta.E[uid])
+            rank      = sorted(meta.I.tolist(), reverse=True).index(incentive) + 1
+            total     = len(meta.hotkeys)
+            return {
+                "uid": uid, "incentive": incentive, "stake": stake,
+                "emission": emission, "rank": rank, "total_miners": total,
+                "block": int(meta.block),
+            }
+        return {"error": "hotkey not found in metagraph"}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def check_apify_status() -> dict:
+    """Returns whether Apify has available credits this month."""
+    try:
+        token = os.getenv("APIFY_API_TOKEN", "")
+        if not token:
+            return {"available": False, "reason": "no token"}
+        url = f"https://api.apify.com/v2/users/me?token={token}"
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            data = json.loads(resp.read())
+        plan = data.get("data", data).get("plan", {})
+        monthly_limit = plan.get("maxMonthlyUsageUsd", 0)
+        pricing = plan.get("planPricing", {})
+        # Check if any actor is disabled due to limit
+        disabled = any(
+            v == "Monthly usage hard limit exceeded"
+            for v in pricing.values()
+            if isinstance(v, str)
+        )
+        return {
+            "available": not disabled,
+            "monthly_limit_usd": monthly_limit,
+            "exhausted": disabled,
+        }
+    except Exception as e:
+        return {"available": False, "reason": str(e)}
+
+
+def x_scraper_in_config(cfg: dict) -> bool:
+    return any(sc["scraper_id"] == "X.apidojo" for sc in cfg["scraper_configs"])
+
+
+def add_x_scraper(cfg: dict) -> dict:
+    if not x_scraper_in_config(cfg):
+        cfg["scraper_configs"].append({
+            "scraper_id": "X.apidojo",
+            "cadence_seconds": 300,
+            "labels_to_scrape": [{
+                "label_choices": [
+                    "#bitcoin", "#bitcoiner", "#bitcoinnews", "#btc", "#crypto",
+                    "#defi", "#decentralizedfinance", "#tao", "#Israel", "#Ukraine",
+                    "#Trump", "#Harris", "#macrocosmos", "#MacrocosmosAI",
+                    "#bittensor", "#cryptocurrency", "#ethereum", "#solana",
+                    "#web3", "#ai", "#artificialintelligence"
+                ],
+                "max_data_entities": 75
+            }]
+        })
+    return cfg
+
+
+def remove_x_scraper(cfg: dict) -> dict:
+    cfg["scraper_configs"] = [
+        sc for sc in cfg["scraper_configs"] if sc["scraper_id"] != "X.apidojo"
+    ]
+    return cfg
+
+
+def parse_log_feedback(lines: list[str]) -> dict:
+    """Extract job win/fail counts, rate-limit hits, scrape volumes by label."""
+    jobs_won     = 0
+    jobs_failed  = 0
+    jobs_nodata  = 0
+    rate_limits  = 0
+    label_counts = Counter()
+    errors       = []
+
+    for line in lines:
+        if "Successfuly resynced" in line or "Successfully submitted" in line:
+            jobs_won += 1
+        elif "Failed to submit" in line or "HTTPStatusError" in line:
+            if "409" not in line:   # 409 = already submitted, not a real failure
+                jobs_failed += 1
+                errors.append(line[-120:])
+        elif "scraper returned no data" in line:
+            jobs_nodata += 1
+        elif "Rate limited" in line:
+            rate_limits += 1
+        # "Completed scrape for subreddit bitcoin. Scraped 100 items"
+        m = re.search(r"Completed scrape for subreddit (\S+)\.\s+Scraped (\d+)", line)
+        if m:
+            label_counts[f"r/{m.group(1)}"] += int(m.group(2))
+
+    return {
+        "jobs_won": jobs_won,
+        "jobs_failed": jobs_failed,
+        "jobs_nodata": jobs_nodata,
+        "rate_limits": rate_limits,
+        "top_labels": label_counts.most_common(10),
+        "recent_errors": errors[-5:],
+    }
+
+
+def load_config() -> dict:
+    return json.loads(CFG_PATH.read_text())
+
+
+def save_config(cfg: dict):
+    CFG_PATH.write_text(json.dumps(cfg, indent=4))
+
+
+def get_reddit_labels(cfg: dict) -> list[str]:
+    for sc in cfg["scraper_configs"]:
+        if sc["scraper_id"] == "Reddit.json":
+            return sc["labels_to_scrape"][0]["label_choices"]
+    return []
+
+
+def get_x_labels(cfg: dict) -> list[str]:
+    for sc in cfg["scraper_configs"]:
+        if sc["scraper_id"] == "X.apidojo":
+            return sc["labels_to_scrape"][0]["label_choices"]
+    return []
+
+
+def set_reddit_cadence(cfg: dict, seconds: int) -> dict:
+    for sc in cfg["scraper_configs"]:
+        if sc["scraper_id"] == "Reddit.json":
+            sc["cadence_seconds"] = seconds
+    return cfg
+
+
+def ensure_all_desirable_labels(cfg: dict) -> tuple[dict, list[str]]:
+    """Add any missing high-value labels. Return updated config + list of additions."""
+    changes = []
+    reddit_labels = get_reddit_labels(cfg)
+    reddit_lower  = [l.lower() for l in reddit_labels]
+    for label in HIGH_VALUE_REDDIT:
+        if label.lower() not in reddit_lower:
+            reddit_labels.append(label)
+            changes.append(f"+ Reddit: {label}")
+
+    x_labels = get_x_labels(cfg)
+    x_lower  = [l.lower() for l in x_labels]
+    for label in HIGH_VALUE_X:
+        if label.lower() not in x_lower:
+            x_labels.append(label)
+            changes.append(f"+ X: {label}")
+
+    for sc in cfg["scraper_configs"]:
+        if sc["scraper_id"] == "Reddit.json":
+            sc["labels_to_scrape"][0]["label_choices"] = reddit_labels
+        elif sc["scraper_id"] == "X.apidojo":
+            sc["labels_to_scrape"][0]["label_choices"] = x_labels
+    return cfg, changes
+
+
+def tune_cadences(cfg: dict, rate_limits: int, db_stats: dict) -> tuple[dict, list[str]]:
+    """Back off Reddit cadence if rate-limited; speed up if clean."""
+    changes = []
+    current = next(
+        (sc["cadence_seconds"] for sc in cfg["scraper_configs"] if sc["scraper_id"] == "Reddit.json"),
+        45
+    )
+    if rate_limits > 20 and current < 90:
+        new_cadence = min(current + 15, 90)
+        cfg = set_reddit_cadence(cfg, new_cadence)
+        changes.append(f"Reddit cadence: {current}s → {new_cadence}s (rate limits: {rate_limits})")
+    elif rate_limits < 3 and current > 30:
+        new_cadence = max(current - 10, 30)
+        cfg = set_reddit_cadence(cfg, new_cadence)
+        changes.append(f"Reddit cadence: {current}s → {new_cadence}s (rate limits low: {rate_limits})")
+    return cfg, changes
+
+
+def restart_miner():
+    subprocess.run(["pm2", "restart", "sn13-miner"], capture_output=True)
+    log("Restarted sn13-miner via pm2.")
+
+
+def write_report(report: dict):
+    ts = dt.datetime.now().strftime("%Y%m%d_%H%M")
+    path = REPORT_DIR / f"report_{ts}.json"
+    path.write_text(json.dumps(report, indent=2, default=str))
+
+    # Keep only last 48 reports (24 hours at 30-min intervals)
+    reports = sorted(REPORT_DIR.glob("report_*.json"))
+    for old in reports[:-48]:
+        old.unlink()
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+def main():
+    log("=" * 60)
+    log("SN13 Monitor & Auto-Improve starting")
+
+    # 1. Read metagraph score
+    log("Fetching metagraph stats...")
+    meta = get_metagraph_stats()
+    log(f"  Metagraph: {meta}")
+
+    # 2. Read database stats
+    db = get_db_stats()
+    log(f"  Database: {db}")
+
+    # 3. Parse recent logs
+    out_lines = read_tail(LOG_PATH, 1000)
+    err_lines = read_tail(ERR_PATH, 500)
+    feedback  = parse_log_feedback(out_lines + err_lines)
+    log(f"  Log feedback: jobs_won={feedback['jobs_won']} failed={feedback['jobs_failed']} "
+        f"nodata={feedback['jobs_nodata']} rate_limits={feedback['rate_limits']}")
+    if feedback["top_labels"]:
+        log(f"  Top Reddit labels: {feedback['top_labels'][:5]}")
+
+    # 4. Load and improve config
+    cfg = load_config()
+    all_changes = []
+
+    # 4a. Check Apify and toggle X scraper on/off automatically
+    apify = check_apify_status()
+    log(f"  Apify status: {apify}")
+    x_in_cfg = x_scraper_in_config(cfg)
+    if apify.get("exhausted") and x_in_cfg:
+        cfg = remove_x_scraper(cfg)
+        all_changes.append("Removed X.apidojo — Apify monthly limit exhausted (resets May 1)")
+    elif apify.get("available") and not x_in_cfg:
+        cfg = add_x_scraper(cfg)
+        all_changes.append("Re-added X.apidojo — Apify credits available again")
+
+    cfg, label_changes = ensure_all_desirable_labels(cfg)
+    all_changes.extend(label_changes)
+
+    cfg, cadence_changes = tune_cadences(cfg, feedback["rate_limits"], db)
+    all_changes.extend(cadence_changes)
+
+    if all_changes:
+        save_config(cfg)
+        log(f"  Config updated ({len(all_changes)} changes): {all_changes}")
+        restart_miner()
+    else:
+        log("  Config unchanged — no improvements needed.")
+
+    # 5. Alert conditions
+    alerts = []
+    if isinstance(meta, dict) and "incentive" in meta:
+        if meta["incentive"] == 0.0:
+            alerts.append("ALERT: Incentive is 0 — validator may be failing our data!")
+        if meta["rank"] and meta["rank"] > meta["total_miners"] * 0.8:
+            alerts.append(f"ALERT: Rank {meta['rank']}/{meta['total_miners']} — bottom 20%, need more data volume")
+    if apify.get("exhausted"):
+        alerts.append("ALERT: Apify free tier exhausted — X scraping disabled until May 1. Upgrade at apify.com ($49/mo Starter) to restore immediately.")
+    if feedback["rate_limits"] > 50:
+        alerts.append(f"ALERT: {feedback['rate_limits']} Reddit rate limits — cadence too aggressive")
+    if feedback["recent_errors"]:
+        alerts.append(f"ERRORS in logs: {feedback['recent_errors']}")
+
+    for alert in alerts:
+        log(f"  *** {alert}")
+
+    # 6. Write report
+    report = {
+        "timestamp": dt.datetime.now().isoformat(),
+        "metagraph": meta,
+        "database": db,
+        "feedback": feedback,
+        "apify": apify,
+        "config_changes": all_changes,
+        "alerts": alerts,
+    }
+    write_report(report)
+    log(f"  Report saved to {REPORT_DIR}")
+    log("=" * 60)
+
+
+if __name__ == "__main__":
+    main()

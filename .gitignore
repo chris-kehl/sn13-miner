@@ -7,6 +7,9 @@ __pycache__/
 .vscode/
 .env
 
+# Sensitive config files — credentials live in .env, not here
+scripts/chris_clawd/config.json
+
 # Playground notebooks
 *Playground.ipynb
 
