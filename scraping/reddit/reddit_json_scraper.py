@@ -1,5 +1,5 @@
-import asyncio
 import os
+import asyncio
 import aiohttp
 import traceback
 import datetime as dt
@@ -18,6 +18,12 @@ from scraping.reddit.utils import (
 )
 from common.protocol import KeywordMode
 
+try:
+    from aiohttp_socks import ProxyConnector
+    _SOCKS_AVAILABLE = True
+except ImportError:
+    _SOCKS_AVAILABLE = False
+
 
 class RedditJsonScraper(Scraper):
     """
@@ -27,43 +33,19 @@ class RedditJsonScraper(Scraper):
 
     USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko)"
     BASE_URL = "https://www.reddit.com"
+    TOR_PROXY = "socks5://127.0.0.1:9050"
 
     # Rate limiting settings
     REQUEST_TIMEOUT = 10  # seconds
     MAX_RETRIES = 3
     RETRY_DELAY = 2  # seconds
 
-    # Optional outbound proxy URL. Set REDDIT_PROXY_URL in the environment
-    # (e.g. http://user:pass@residential-gateway.example.com:7777) to route
-    # all Reddit JSON requests through a residential / non-data-center IP.
-    # Reddit returns HTTP 403 for the public JSON endpoints when the source
-    # IP belongs to a hosting provider, so this is the standard workaround
-    # for VPS-hosted miners that cannot use the OAuth (PRAW) path.
-    #
-    # Only http:// and https:// proxies are honoured. socks5:// URLs are
-    # silently ignored because aiohttp does not support them natively, and
-    # operators commonly set HTTPS_PROXY=socks5://... for unrelated tools
-    # (e.g. Tor); we don't want to break Reddit fetching by routing through
-    # an incompatible proxy.
-    @staticmethod
-    def _get_proxy_url() -> Optional[str]:
-        for var in (
-            "REDDIT_PROXY_URL",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-        ):
-            value = os.getenv(var)
-            if not value:
-                continue
-            value = value.strip()
-            if not value:
-                continue
-            if value.startswith(("http://", "https://")):
-                return value
-            # Skip socks5:// and other schemes aiohttp can't handle.
-        return None
+    def _make_session(self, **kwargs) -> aiohttp.ClientSession:
+        headers = {"User-Agent": self.USER_AGENT}
+        if _SOCKS_AVAILABLE and os.getenv("USE_TOR_PROXY", "").lower() == "true":
+            connector = ProxyConnector.from_url(self.TOR_PROXY)
+            return aiohttp.ClientSession(headers=headers, connector=connector, **kwargs)
+        return aiohttp.ClientSession(headers=headers, **kwargs)
 
     async def validate(self, entities: List[DataEntity]) -> List[ValidationResult]:
         """
@@ -74,7 +56,7 @@ class RedditJsonScraper(Scraper):
 
         results: List[ValidationResult] = []
 
-        async with aiohttp.ClientSession(headers={"User-Agent": self.USER_AGENT}) as session:
+        async with self._make_session() as session:
             for entity in entities:
                 # 1) Basic URI sanity check
                 if not is_valid_reddit_url(entity.uri):
@@ -160,7 +142,7 @@ class RedditJsonScraper(Scraper):
 
         contents = []
         try:
-            async with aiohttp.ClientSession(headers={"User-Agent": self.USER_AGENT}) as session:
+            async with self._make_session() as session:
                 # Fetch posts from the subreddit
                 # IMPORTANT: raw_json=1 returns unescaped text (e.g., ">" instead of "&gt;")
                 # This matches PRAW output format for consistent validation with miners
@@ -238,7 +220,7 @@ class RedditJsonScraper(Scraper):
         limit = min(limit, 100)  # Reddit API max is 100
 
         try:
-            async with aiohttp.ClientSession(headers={"User-Agent": self.USER_AGENT}) as session:
+            async with self._make_session() as session:
 
                 # Case 1: Search by usernames
                 if usernames:
@@ -278,10 +260,16 @@ class RedditJsonScraper(Scraper):
                         else:  # keyword_mode == "any"
                             search_query = ' OR '.join(f'"{keyword}"' for keyword in keywords)
 
-                        url = f"{self.BASE_URL}/r/{subreddit_name}/search.json?q={search_query}&restrict_sr=1&limit={limit}&sort=new&raw_json=1"
+                        if subreddit_name == "all":
+                            # Global keyword search across all of Reddit.
+                            # Fetch 100 so date-range filtering has enough candidates.
+                            url = f"{self.BASE_URL}/r/all/search.json?q={search_query}&sort=top&t=week&limit=100&raw_json=1"
+                        else:
+                            url = f"{self.BASE_URL}/r/{subreddit_name}/search.json?q={search_query}&restrict_sr=1&limit={limit}&sort=new&raw_json=1"
                     else:
-                        # No keywords, just get recent posts
-                        url = f"{self.BASE_URL}/r/{subreddit_name}/new.json?limit={limit}&raw_json=1"
+                        # No keywords — fetch 100 recent posts so date-range filter
+                        # has enough candidates (newest limit posts are often from today).
+                        url = f"{self.BASE_URL}/r/{subreddit_name}/new.json?limit=100&raw_json=1"
 
                     posts = await self._fetch_posts(session, url)
 
@@ -330,14 +318,9 @@ class RedditJsonScraper(Scraper):
         Returns:
             List of post/comment data dictionaries
         """
-        proxy = self._get_proxy_url()
         for attempt in range(self.MAX_RETRIES):
             try:
-                async with session.get(
-                    url,
-                    timeout=self.REQUEST_TIMEOUT,
-                    proxy=proxy,
-                ) as response:
+                async with session.get(url, timeout=self.REQUEST_TIMEOUT) as response:
                     if response.status == 429:
                         # Rate limited, wait and retry
                         retry_after = int(response.headers.get("Retry-After", self.RETRY_DELAY))
@@ -400,11 +383,7 @@ class RedditJsonScraper(Scraper):
         json_url = f"{clean_url}.json?raw_json=1"
 
         try:
-            async with session.get(
-                json_url,
-                timeout=self.REQUEST_TIMEOUT,
-                proxy=self._get_proxy_url(),
-            ) as response:
+            async with session.get(json_url, timeout=self.REQUEST_TIMEOUT) as response:
                 if response.status != 200:
                     return None
 
