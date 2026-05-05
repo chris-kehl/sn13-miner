@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""
+Fetch the live SN13 dynamic desirability list and update scraping_config.json.
+
+Exit codes:
+  0 — config unchanged (miner does not need to restart)
+  1 — config was updated (miner should restart)
+"""
+import asyncio
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = REPO_ROOT / "scraping/config/scraping_config.json"
+DEFAULT_JSON = REPO_ROOT / "dynamic_desirability/default.json"
+API_BASE = "https://data-universe-api.api.macrocosmos.ai"
+
+REDDIT_CADENCE = 30
+REDDIT_MAX_ENTITIES = 1000
+YOUTUBE_CADENCE = 3600
+YOUTUBE_MAX_ENTITIES = 100
+
+YOUTUBE_LABEL_GROUPS = [
+    [
+        "#ytq_iran_war", "#ytq_ukraine_war", "#ytq_geopolitics", "#ytq_world_news",
+        "#ytq_business_news", "#ytq_stock_market", "#ytq_global_economy", "#ytq_energy_crisis"
+    ],
+    [
+        "#ytq_artificial_intelligence", "#ytq_ai_news", "#ytq_machine_learning",
+        "#ytq_generative_ai", "#ytq_chatgpt", "#ytq_openai", "#ytq_claude_ai", "#ytq_llm"
+    ]
+]
+
+
+def _config_hash(config: dict) -> str:
+    return hashlib.md5(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+
+def _build_config(reddit_labels: list) -> dict:
+    return {
+        "scraper_configs": [
+            {
+                "scraper_id": "Reddit.json",
+                "cadence_seconds": REDDIT_CADENCE,
+                "labels_to_scrape": [
+                    {
+                        "label_choices": reddit_labels,
+                        "max_data_entities": REDDIT_MAX_ENTITIES
+                    }
+                ]
+            },
+            {
+                "scraper_id": "YouTube.rss",
+                "cadence_seconds": YOUTUBE_CADENCE,
+                "labels_to_scrape": [
+                    {
+                        "label_choices": group,
+                        "max_data_entities": YOUTUBE_MAX_ENTITIES
+                    }
+                    for group in YOUTUBE_LABEL_GROUPS
+                ]
+            }
+        ]
+    }
+
+
+def _labels_from_default() -> list:
+    with open(DEFAULT_JSON) as f:
+        jobs = json.load(f)
+    labels = [
+        j["params"]["label"] for j in jobs
+        if j["params"].get("platform") == "reddit" and j["params"].get("label")
+    ]
+    return sorted(set(labels), key=str.casefold)
+
+
+async def _fetch_reddit_labels() -> list:
+    import os
+    import uuid
+    import base64
+    from hashlib import sha256
+    import bittensor as bt
+    import httpx
+    from common.api_client import DynamicDesirabilityList
+
+    wallet_name = os.getenv("MINER_WALLET_NAME", "validator")
+    hotkey_name = os.getenv("MINER_HOTKEY_NAME", "sn13_hotkey")
+    wallet = bt.wallet(name=wallet_name, hotkey=hotkey_name)
+    keypair = wallet.hotkey
+
+    # Build signed headers
+    ts = str(int(__import__("time").time() * 1000))
+    nonce = str(uuid.uuid4())
+    message = f"{sha256(b'').hexdigest()}.{nonce}.{ts}"
+    sig_b64 = base64.b64encode(keypair.sign(message)).decode()
+    headers = {
+        "X-Tao-Version": "2",
+        "X-Tao-Timestamp": ts,
+        "X-Tao-Nonce": nonce,
+        "X-Tao-Signed-By": keypair.ss58_address,
+        "X-Tao-Signature": sig_b64,
+    }
+
+    # Use Tor proxy on datacenter machines to avoid IP blocks
+    proxy = None
+    if os.getenv("USE_TOR_PROXY", "").lower() == "true":
+        proxy = "socks5://127.0.0.1:9050"
+
+    url = f"{API_BASE}/dynamic-desirability/miner/get-latest-list"
+    async with httpx.AsyncClient(proxy=proxy, timeout=30) as http:
+        resp = await http.get(url, headers=headers)
+        resp.raise_for_status()
+        dd_list = DynamicDesirabilityList.model_validate(resp.json())
+
+    entries = [e for e in dd_list.entries if e.platform == "reddit" and e.label]
+    entries.sort(key=lambda e: (e.weight or 1.0), reverse=True)
+    return [e.label for e in entries]
+
+
+def main() -> int:
+    old_hash = None
+    if CONFIG_PATH.exists():
+        try:
+            with open(CONFIG_PATH) as f:
+                old_hash = _config_hash(json.load(f))
+        except Exception:
+            pass
+
+    try:
+        labels = asyncio.run(_fetch_reddit_labels())
+        if not labels:
+            raise ValueError("API returned empty label list")
+        print(f"[update_config] Fetched {len(labels)} Reddit labels from desirability API")
+    except Exception as e:
+        print(f"[update_config] API fetch failed ({e}) — falling back to default.json")
+        labels = _labels_from_default()
+
+    new_config = _build_config(labels)
+    new_hash = _config_hash(new_config)
+
+    if new_hash == old_hash:
+        print("[update_config] scraping_config.json unchanged")
+        return 0
+
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(CONFIG_PATH, "w") as f:
+        json.dump(new_config, f, indent=4)
+    print(f"[update_config] scraping_config.json updated — {len(labels)} Reddit labels")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
