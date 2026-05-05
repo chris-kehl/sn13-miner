@@ -38,32 +38,46 @@ def _config_hash(config: dict) -> str:
     return hashlib.md5(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
 
+def _supported_scrapers() -> set:
+    """Return the set of scraper_id enum values this checkout's pydantic schema
+    accepts. Different forks of macrocosm-os/data-universe ship different
+    enum variants (e.g. YouTube.rss is only present on certain forks). Falling
+    back to a permissive default keeps the script working if the import fails."""
+    try:
+        from scraping.scraper import ScraperId
+        return {e.value for e in ScraperId}
+    except Exception:
+        return {"Reddit.json", "Reddit.custom", "Reddit.mc", "X.flash",
+                "X.apidojo", "X.microworlds", "X.quacker"}
+
+
 def _build_config(reddit_labels: list) -> dict:
-    return {
-        "scraper_configs": [
-            {
-                "scraper_id": "Reddit.json",
-                "cadence_seconds": REDDIT_CADENCE,
-                "labels_to_scrape": [
-                    {
-                        "label_choices": reddit_labels,
-                        "max_data_entities": REDDIT_MAX_ENTITIES
-                    }
-                ]
-            },
-            {
-                "scraper_id": "YouTube.rss",
-                "cadence_seconds": YOUTUBE_CADENCE,
-                "labels_to_scrape": [
-                    {
-                        "label_choices": group,
-                        "max_data_entities": YOUTUBE_MAX_ENTITIES
-                    }
-                    for group in YOUTUBE_LABEL_GROUPS
-                ]
-            }
-        ]
-    }
+    supported = _supported_scrapers()
+    scraper_configs = [
+        {
+            "scraper_id": "Reddit.json",
+            "cadence_seconds": REDDIT_CADENCE,
+            "labels_to_scrape": [
+                {
+                    "label_choices": reddit_labels,
+                    "max_data_entities": REDDIT_MAX_ENTITIES
+                }
+            ]
+        }
+    ]
+    if "YouTube.rss" in supported:
+        scraper_configs.append({
+            "scraper_id": "YouTube.rss",
+            "cadence_seconds": YOUTUBE_CADENCE,
+            "labels_to_scrape": [
+                {
+                    "label_choices": group,
+                    "max_data_entities": YOUTUBE_MAX_ENTITIES
+                }
+                for group in YOUTUBE_LABEL_GROUPS
+            ]
+        })
+    return {"scraper_configs": scraper_configs}
 
 
 def _labels_from_default() -> list:
