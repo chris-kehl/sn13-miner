@@ -1,4 +1,5 @@
 import asyncio
+import os
 import aiohttp
 import traceback
 import datetime as dt
@@ -31,6 +32,38 @@ class RedditJsonScraper(Scraper):
     REQUEST_TIMEOUT = 10  # seconds
     MAX_RETRIES = 3
     RETRY_DELAY = 2  # seconds
+
+    # Optional outbound proxy URL. Set REDDIT_PROXY_URL in the environment
+    # (e.g. http://user:pass@residential-gateway.example.com:7777) to route
+    # all Reddit JSON requests through a residential / non-data-center IP.
+    # Reddit returns HTTP 403 for the public JSON endpoints when the source
+    # IP belongs to a hosting provider, so this is the standard workaround
+    # for VPS-hosted miners that cannot use the OAuth (PRAW) path.
+    #
+    # Only http:// and https:// proxies are honoured. socks5:// URLs are
+    # silently ignored because aiohttp does not support them natively, and
+    # operators commonly set HTTPS_PROXY=socks5://... for unrelated tools
+    # (e.g. Tor); we don't want to break Reddit fetching by routing through
+    # an incompatible proxy.
+    @staticmethod
+    def _get_proxy_url() -> Optional[str]:
+        for var in (
+            "REDDIT_PROXY_URL",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ):
+            value = os.getenv(var)
+            if not value:
+                continue
+            value = value.strip()
+            if not value:
+                continue
+            if value.startswith(("http://", "https://")):
+                return value
+            # Skip socks5:// and other schemes aiohttp can't handle.
+        return None
 
     async def validate(self, entities: List[DataEntity]) -> List[ValidationResult]:
         """
@@ -297,9 +330,14 @@ class RedditJsonScraper(Scraper):
         Returns:
             List of post/comment data dictionaries
         """
+        proxy = self._get_proxy_url()
         for attempt in range(self.MAX_RETRIES):
             try:
-                async with session.get(url, timeout=self.REQUEST_TIMEOUT) as response:
+                async with session.get(
+                    url,
+                    timeout=self.REQUEST_TIMEOUT,
+                    proxy=proxy,
+                ) as response:
                     if response.status == 429:
                         # Rate limited, wait and retry
                         retry_after = int(response.headers.get("Retry-After", self.RETRY_DELAY))
@@ -362,7 +400,11 @@ class RedditJsonScraper(Scraper):
         json_url = f"{clean_url}.json?raw_json=1"
 
         try:
-            async with session.get(json_url, timeout=self.REQUEST_TIMEOUT) as response:
+            async with session.get(
+                json_url,
+                timeout=self.REQUEST_TIMEOUT,
+                proxy=self._get_proxy_url(),
+            ) as response:
                 if response.status != 200:
                     return None
 
