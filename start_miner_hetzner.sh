@@ -1,19 +1,31 @@
 #!/bin/bash
-# data_clawd — SN13 miner with live desirability auto-update
+# SN13 miner wrapper with live desirability auto-update.
 # Polls the DD API every 30 min; restarts miner + rotates log if config changes.
+#
+# All operator-specific values (wallet name, hotkey, axon IP, paths) are
+# sourced from .env so this script can live in version control without leaking
+# any deployment-specific information. See .env.example for the full list.
 
-REPO=/root/data-universe
-PYTHON=$REPO/venv/bin/python3
-LOG_DIR=$REPO/logs
-DD_CHECK_SECS=1800
-POLL_SECS=30
-LOG_KEEP=10
+REPO=${REPO:-$HOME/data-universe}
+PYTHON=${PYTHON:-$REPO/venv/bin/python3}
+LOG_DIR=${LOG_DIR:-$REPO/logs}
+DD_CHECK_SECS=${DD_CHECK_SECS:-1800}
+POLL_SECS=${POLL_SECS:-30}
+LOG_KEEP=${LOG_KEEP:-10}
 
 MINER_PID=""
 
 export PYTHONPATH="$REPO"
 cd "$REPO"
 set -a; source "$REPO/.env"; set +a
+
+# Required after sourcing .env. The DD API signs with this hotkey; the running
+# miner registers as this hotkey. Both must point at a hotkey registered on
+# netuid 13.
+: "${MINER_WALLET_NAME:?MINER_WALLET_NAME must be set in .env}"
+: "${MINER_HOTKEY_NAME:?MINER_HOTKEY_NAME must be set in .env}"
+: "${MINER_AXON_EXTERNAL_IP:?MINER_AXON_EXTERNAL_IP must be set in .env}"
+export MINER_WALLET_NAME MINER_HOTKEY_NAME
 
 # Route all httpx traffic through Tor on datacenter IP (avoids Macrocosmos API 404)
 if [ "${USE_TOR_PROXY:-}" = "true" ]; then
@@ -37,10 +49,10 @@ _start_miner() {
     _log "Starting miner → $logfile"
 
     "$PYTHON" "$REPO/neurons/miner.py" \
-        --wallet.name validator \
-        --wallet.hotkey sn13_hetzner \
-        --netuid 13 \
-        --axon.external_ip 178.104.111.23 \
+        --wallet.name "$MINER_WALLET_NAME" \
+        --wallet.hotkey "$MINER_HOTKEY_NAME" \
+        --netuid "${NETUID:-13}" \
+        --axon.external_ip "$MINER_AXON_EXTERNAL_IP" \
         --logging.info \
         >> "$logfile" 2>&1 &
 
@@ -48,7 +60,7 @@ _start_miner() {
     _log "Miner PID: $MINER_PID"
 }
 
-_log "=== data_clawd miner startup ==="
+_log "=== SN13 miner startup ==="
 _log "Fetching live desirability list..."
 _update_config || true
 

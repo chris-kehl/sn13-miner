@@ -1,13 +1,19 @@
 #!/bin/bash
-# data_clawd — SN13 miner (VPS2) with live desirability auto-update
-# Polls the DD API every 30 min; restarts miner + rotates log if config changes.
+# SN13 miner wrapper (alternate layout: state files under $HOME/sn13-miner)
+# with live desirability auto-update.
+#
+# All operator-specific values (wallet name, hotkey, axon IP, paths) are
+# sourced from .env so this script can live in version control without leaking
+# any deployment-specific information. See .env.example for the full list.
 
-REPO=$HOME/data-universe
-PYTHON=$REPO/venv/bin/python3
-LOG_DIR=$HOME/sn13-miner/logs
-DD_CHECK_SECS=1800
-POLL_SECS=30
-LOG_KEEP=10
+REPO=${REPO:-$HOME/data-universe}
+PYTHON=${PYTHON:-$REPO/venv/bin/python3}
+LOG_DIR=${LOG_DIR:-$HOME/sn13-miner/logs}
+MINER_DB=${MINER_DB:-$HOME/sn13-miner/SqliteMinerStorage.sqlite}
+MINER_STATE_FILE=${MINER_STATE_FILE:-$HOME/sn13-miner/state_file.json}
+DD_CHECK_SECS=${DD_CHECK_SECS:-1800}
+POLL_SECS=${POLL_SECS:-30}
+LOG_KEEP=${LOG_KEEP:-10}
 
 MINER_PID=""
 
@@ -16,11 +22,13 @@ cd "$REPO"
 source "$REPO/venv/bin/activate"
 set -a; source "$REPO/.env"; set +a
 
-# Identifies which wallet/hotkey update_scraping_config.py should sign DD API
-# requests with. Must match the --wallet.name / --wallet.hotkey passed to the
-# miner below so the API trusts the call.
-export MINER_WALLET_NAME="validator"
-export MINER_HOTKEY_NAME="sn13_vps2"
+# Required after sourcing .env. The DD API signs with this hotkey; the running
+# miner registers as this hotkey. Both must point at a hotkey registered on
+# netuid 13.
+: "${MINER_WALLET_NAME:?MINER_WALLET_NAME must be set in .env}"
+: "${MINER_HOTKEY_NAME:?MINER_HOTKEY_NAME must be set in .env}"
+: "${MINER_AXON_EXTERNAL_IP:?MINER_AXON_EXTERNAL_IP must be set in .env}"
+export MINER_WALLET_NAME MINER_HOTKEY_NAME
 
 # Route all httpx + aiohttp + curl traffic through Tor on datacenter IP
 # (avoids Macrocosmos API 404 / Reddit 403 from Hetzner ASN).
@@ -45,20 +53,20 @@ _start_miner() {
     _log "Starting miner -> $logfile"
 
     "$PYTHON" "$REPO/neurons/miner.py" \
-        --wallet.name validator \
-        --wallet.hotkey sn13_vps2 \
-        --netuid 13 \
-        --axon.external_ip 178.105.60.37 \
+        --wallet.name "$MINER_WALLET_NAME" \
+        --wallet.hotkey "$MINER_HOTKEY_NAME" \
+        --netuid "${NETUID:-13}" \
+        --axon.external_ip "$MINER_AXON_EXTERNAL_IP" \
         --logging.info \
-        --neuron.database_name $HOME/sn13-miner/SqliteMinerStorage.sqlite \
-        --miner_upload_state_file $HOME/sn13-miner/state_file.json \
+        --neuron.database_name "$MINER_DB" \
+        --miner_upload_state_file "$MINER_STATE_FILE" \
         >> "$logfile" 2>&1 &
 
     MINER_PID=$!
     _log "Miner PID: $MINER_PID"
 }
 
-_log "=== data_clawd VPS2 miner startup ==="
+_log "=== SN13 miner startup ==="
 _log "Fetching live desirability list..."
 _update_config || true
 
