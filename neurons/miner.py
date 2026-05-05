@@ -19,6 +19,7 @@ import asyncio
 from collections import defaultdict
 import contextlib
 import copy
+import os
 import sys
 import threading
 import time
@@ -738,28 +739,82 @@ class Miner:
                 )
 
             elif synapse.source == DataSource.REDDIT:
-                # Use RedditJsonScraper (no API keys required)
-                bt.logging.info("Using RedditJsonScraper (no API keys)")
-                scraper = RedditJsonScraper()
-
-                if not scraper:
-                    bt.logging.error(
-                        f"No scraper available for ID: {ScraperId.REDDIT_JSON}"
-                    )
-                    synapse.data = []
-                    return synapse
-
-                data = await scraper.on_demand_scrape(
-                    usernames=synapse.usernames,
-                    subreddit=synapse.keywords[0] if synapse.keywords else None,
-                    keywords=(
-                        synapse.keywords[1:] if len(synapse.keywords) > 1 else None
-                    ),
-                    keyword_mode=synapse.keyword_mode,
-                    start_datetime=start_dt,
-                    end_datetime=end_dt,
-                    limit=synapse.limit,
+                # Prefer RedditCustomScraper (PRAW/OAuth) when valid Reddit API
+                # credentials are configured. The unauthenticated
+                # RedditJsonScraper hits www.reddit.com/*.json directly and
+                # gets HTTP 403 from data-center IPs, so it is only a fallback
+                # for misconfigured environments.
+                cid = (os.getenv("REDDIT_CLIENT_ID") or "").strip()
+                csec = (os.getenv("REDDIT_CLIENT_SECRET") or "").strip()
+                ruser = (os.getenv("REDDIT_USERNAME") or "").strip()
+                rpass = (os.getenv("REDDIT_PASSWORD") or "").strip()
+                placeholder_prefixes = ("your_", "<", "changeme", "REPLACE")
+                creds_look_real = (
+                    bool(cid) and bool(csec) and bool(ruser) and bool(rpass)
+                    and not any(cid.lower().startswith(p) for p in placeholder_prefixes)
+                    and not any(csec.lower().startswith(p) for p in placeholder_prefixes)
+                    and "@" not in ruser  # Reddit usernames cannot contain '@'
                 )
+
+                data = []
+                if creds_look_real:
+                    bt.logging.info(
+                        "Using RedditCustomScraper (Reddit OAuth credentials)"
+                    )
+                    try:
+                        scraper = RedditCustomScraper()
+                        data = await scraper.on_demand_scrape(
+                            usernames=synapse.usernames,
+                            subreddit=(
+                                synapse.keywords[0] if synapse.keywords else "all"
+                            ),
+                            keywords=(
+                                synapse.keywords[1:]
+                                if synapse.keywords and len(synapse.keywords) > 1
+                                else None
+                            ),
+                            keyword_mode=synapse.keyword_mode,
+                            start_datetime=start_dt,
+                            end_datetime=end_dt,
+                            limit=synapse.limit or 100,
+                        )
+                    except Exception as e:
+                        bt.logging.warning(
+                            f"RedditCustomScraper failed ({e!r}); "
+                            "falling back to RedditJsonScraper"
+                        )
+                        data = []
+
+                if not data:
+                    if not creds_look_real:
+                        bt.logging.warning(
+                            "Reddit OAuth credentials missing or look like "
+                            "placeholders; using RedditJsonScraper. "
+                            "Set REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET / "
+                            "REDDIT_USERNAME / REDDIT_PASSWORD in .env to "
+                            "avoid HTTP 403 from data-center IPs."
+                        )
+                    else:
+                        bt.logging.info(
+                            "Falling back to RedditJsonScraper (no API keys)"
+                        )
+                    scraper = RedditJsonScraper()
+                    data = await scraper.on_demand_scrape(
+                        usernames=synapse.usernames,
+                        subreddit=(
+                            synapse.keywords[0] if synapse.keywords else None
+                        ),
+                        keywords=(
+                            synapse.keywords[1:]
+                            if synapse.keywords and len(synapse.keywords) > 1
+                            else None
+                        ),
+                        keyword_mode=synapse.keyword_mode,
+                        start_datetime=start_dt,
+                        end_datetime=end_dt,
+                        limit=synapse.limit,
+                    )
+
                 synapse.data = data[: synapse.limit] if synapse.limit else data
 
             synapse.version = constants.PROTOCOL_VERSION
