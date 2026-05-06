@@ -142,14 +142,27 @@ def main() -> int:
         except Exception:
             pass
 
+    api_failed = False
     try:
         labels = asyncio.run(_fetch_reddit_labels())
         if not labels:
             raise ValueError("API returned empty label list")
         print(f"[update_config] Fetched {len(labels)} Reddit labels from desirability API")
     except Exception as e:
-        print(f"[update_config] API fetch failed ({e}) — falling back to default.json")
+        api_failed = True
+        labels = []
+        print(f"[update_config] API fetch failed ({e})")
+
+    if api_failed:
+        # Preserve a previously-good scraping_config.json instead of clobbering
+        # it with the static default.json bundle. The default list is only ~10
+        # labels, so falling back to it would shrink a healthy DD-fetched config
+        # by 30x+. Only seed from default.json when no config exists yet.
+        if CONFIG_PATH.exists() and old_hash is not None:
+            print("[update_config] preserving existing scraping_config.json")
+            return 0
         labels = _labels_from_default()
+        print(f"[update_config] no existing config — seeding from default.json ({len(labels)} labels)")
 
     new_config = _build_config(labels)
     new_hash = _config_hash(new_config)
