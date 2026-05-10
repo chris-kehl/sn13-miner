@@ -2,7 +2,7 @@
 """Periodic Apify-budget alerter (Layer 2 of the budget watchdog).
 
 Designed to run from cron every 30 minutes. Compares current Apify monthly
-usage against percentage thresholds (50% / 80% / 95%) and sends a Telegram
+usage against percentage thresholds (75% / 80% / 95%) and sends a Telegram
 alert when a NEW threshold is crossed within the current monthly cycle.
 
 A small JSON state file (default /var/log/apify_budget_state.json) tracks
@@ -44,7 +44,7 @@ except ImportError:
     pass
 
 DEFAULT_STATE_FILE = "/var/log/apify_budget_state.json"
-THRESHOLDS_PCT = (50, 80, 95, 100)  # 100 = "over cap" alert
+THRESHOLDS_PCT = (75, 80, 95, 100)  # 100 = "over cap" alert
 
 
 def _http_get_json(url: str, timeout: float = 10.0) -> dict | None:
