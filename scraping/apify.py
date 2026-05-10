@@ -5,6 +5,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from decimal import Decimal
 from typing import List, Optional, Tuple
 
 from apify_client import ApifyClientAsync
@@ -31,6 +32,15 @@ USAGE_CACHE_TTL_SECS = 300
 # Headroom: stop new actor runs slightly BEFORE the hard limit so we don't
 # accidentally tip over due to in-flight usage that hasn't been billed yet.
 DEFAULT_BUDGET_HEADROOM_USD = 0.10
+
+# Per-run hard cap (Apify aborts the run if charges exceed this). Picked at
+# ~50x the typical apidojo 5-tweet run cost so individual runs have plenty of
+# headroom while a single runaway run can't burn through the monthly budget.
+# Some pay-per-event actors (e.g. apidojo/tweet-scraper after its 2026
+# migration) ship a default of $0.002 which is too small to even start the
+# actor and causes every run to abort with status='ABORTED' — so we override
+# the actor's default with a value that comfortably covers a normal run.
+DEFAULT_PER_RUN_CHARGE_CAP_USD = 0.10
 
 
 class RunConfig(StrictBaseModel):
@@ -63,6 +73,19 @@ class RunConfig(StrictBaseModel):
 
     memory_mb: Optional[int] = Field(
         description="The amount of memory in mb to use for this run.", default=None
+    )
+
+    max_total_charge_usd: Optional[float] = Field(
+        description=(
+            "Per-run hard cap on Apify charges in USD. Apify aborts the run "
+            "automatically when this is hit. Some pay-per-event actors (e.g. "
+            "apidojo/tweet-scraper after its 2026 migration) ship a default of "
+            "$0.002, which is too small to even start the actor and causes "
+            "every run to abort with status='ABORTED'. Set this to a value that "
+            "comfortably covers a single run's expected cost (e.g. ~$0.10 for "
+            "a 5-tweet apidojo scrape)."
+        ),
+        default=DEFAULT_PER_RUN_CHARGE_CAP_USD,
     )
 
 
@@ -292,9 +315,18 @@ class ActorRunner:
 
         client = ApifyClientAsync(config.api_key)
 
+        # apify-client expects a Decimal for max_total_charge_usd; convert
+        # from float via str() to avoid the float-binary-repr quirks.
+        max_charge_usd: Optional[Decimal] = (
+            Decimal(str(config.max_total_charge_usd))
+            if config.max_total_charge_usd is not None
+            else None
+        )
+
         run = await client.actor(config.actor_id).call(
             run_input=run_input,
             max_items=config.max_data_entities,
+            max_total_charge_usd=max_charge_usd,
             timeout_secs=config.timeout_secs,
             # If not set, the client will wait indefinitely for the run to finish. Ensure we don't wait forever.
             wait_secs=config.timeout_secs + 5,
