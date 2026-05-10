@@ -51,7 +51,14 @@ def _supported_scrapers() -> set:
                 "X.apidojo", "X.microworlds", "X.quacker"}
 
 
-def _build_config(reddit_labels: list) -> dict:
+def _build_config(reddit_labels: list, existing: dict | None = None) -> dict:
+    """Build a fresh scraping_config dict.
+
+    The DD refresh only owns the Reddit.json and YouTube.rss entries.
+    Any other scrapers the operator has manually configured (X.apidojo,
+    X.microworlds, etc.) are PRESERVED from `existing` so a periodic
+    refresh doesn't silently disable them.
+    """
     supported = _supported_scrapers()
     scraper_configs = [
         {
@@ -77,6 +84,14 @@ def _build_config(reddit_labels: list) -> dict:
                 for group in YOUTUBE_LABEL_GROUPS
             ]
         })
+
+    # Preserve manually-configured scrapers (anything not in the managed set).
+    managed_ids = {"Reddit.json", "YouTube.rss"}
+    if existing:
+        for s in existing.get("scraper_configs", []):
+            sid = s.get("scraper_id") if isinstance(s, dict) else None
+            if sid and sid not in managed_ids and sid in supported:
+                scraper_configs.append(s)
     return {"scraper_configs": scraper_configs}
 
 
@@ -135,12 +150,14 @@ async def _fetch_reddit_labels() -> list:
 
 def main() -> int:
     old_hash = None
+    existing_cfg = None
     if CONFIG_PATH.exists():
         try:
             with open(CONFIG_PATH) as f:
-                old_hash = _config_hash(json.load(f))
+                existing_cfg = json.load(f)
+            old_hash = _config_hash(existing_cfg)
         except Exception:
-            pass
+            existing_cfg = None
 
     api_failed = False
     try:
@@ -164,7 +181,7 @@ def main() -> int:
         labels = _labels_from_default()
         print(f"[update_config] no existing config — seeding from default.json ({len(labels)} labels)")
 
-    new_config = _build_config(labels)
+    new_config = _build_config(labels, existing=existing_cfg)
     new_hash = _config_hash(new_config)
 
     if new_hash == old_hash:
@@ -174,7 +191,17 @@ def main() -> int:
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     with open(CONFIG_PATH, "w") as f:
         json.dump(new_config, f, indent=4)
-    print(f"[update_config] scraping_config.json updated — {len(labels)} Reddit labels")
+    _n_other = len([
+        s for s in new_config["scraper_configs"]
+        if s.get("scraper_id") not in {"Reddit.json", "YouTube.rss"}
+    ])
+    if _n_other:
+        print(
+            f"[update_config] scraping_config.json updated — {len(labels)} Reddit "
+            f"labels, {_n_other} preserved manual scraper(s)"
+        )
+    else:
+        print(f"[update_config] scraping_config.json updated — {len(labels)} Reddit labels")
     return 1
 
 
