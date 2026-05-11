@@ -530,6 +530,15 @@ def run(args: argparse.Namespace) -> int:
         _save_state(state_file, state)
         return 13
 
+    # The Rust-backed bittensor_wallet 4.x ignores `Wallet.get_coldkey(password=...)`
+    # kwargs. To make ``wallet.get_coldkey()`` (and downstream calls like
+    # ``subtensor.burned_register``) work non-interactively, the password must
+    # be planted in bittensor's internal cache via ``keyfile.save_password_to_env``.
+    # We use ``Keyfile.get_keypair(password=...)`` for the explicit decryption test
+    # (which DOES honor the kwarg), and only call ``save_password_to_env`` once
+    # we know the password is correct.
+    keyfile = wallet.coldkey_file
+
     unlocked_via = None
     last_unlock_err: Optional[Exception] = None
     last_unlock_err_kind = "none"
@@ -539,24 +548,41 @@ def run(args: argparse.Namespace) -> int:
             _log(f"password env {env_name} not set; skipping")
             last_unlock_err_kind = "empty"
             continue
+        # Verify decryption via Keyfile.get_keypair (honors password kwarg)
         try:
-            wallet.get_coldkey(password=candidate)
+            kp = keyfile.get_keypair(password=candidate)
         except Exception as e:
             _log(f"unlock via {env_name} failed: {type(e).__name__}")
             last_unlock_err = e
             last_unlock_err_kind = type(e).__name__
             continue
-        # Sanity: verify decrypted ss58 matches our pubkey
         try:
-            ck_ss58 = wallet.coldkey.ss58_address
+            ck_ss58 = kp.ss58_address
         except Exception as e:
-            _log(f"unlock via {env_name} returned but coldkey access raised: {e}")
+            _log(f"unlock via {env_name} returned but ss58 access raised: {e}")
             last_unlock_err = e
             last_unlock_err_kind = type(e).__name__
             continue
         if ck_ss58 != coldkeypub:
             _log(f"unlock via {env_name}: ss58 mismatch ({ck_ss58} vs {coldkeypub}); trying next")
             last_unlock_err_kind = "ss58-mismatch"
+            continue
+        # Password verified — plant it in bittensor's internal cache so
+        # downstream wallet.get_coldkey() and burned_register() can decrypt
+        # without interactive prompt.
+        try:
+            keyfile.save_password_to_env(candidate)
+        except Exception as e:
+            _log(f"save_password_to_env failed: {e}")
+            last_unlock_err = e
+            last_unlock_err_kind = type(e).__name__
+            continue
+        try:
+            wallet.get_coldkey()
+        except Exception as e:
+            _log(f"wallet.get_coldkey() post-plant failed: {e}")
+            last_unlock_err = e
+            last_unlock_err_kind = type(e).__name__
             continue
         unlocked_via = env_name
         _log(f"coldkey unlocked via {env_name}")
