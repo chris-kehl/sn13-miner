@@ -134,6 +134,35 @@ def _regs_in_last_24h(state: dict) -> int:
     return count
 
 
+def _bump_transient(state: dict, kind: str, threshold: int) -> bool:
+    """Increment a transient-failure counter; return True only on the cycle that
+    first crosses the alert threshold. Subsequent failures of the same kind stay
+    log-only until recovery clears the counter.
+    """
+    tf = state.setdefault("transient_failures", {})
+    rec = tf.setdefault(kind, {"count": 0, "first_seen_at": None, "alert_fired": False})
+    rec["count"] = int(rec.get("count", 0)) + 1
+    if rec["count"] == 1:
+        rec["first_seen_at"] = _utcnow_iso()
+    should_alert = (rec["count"] >= threshold) and not rec.get("alert_fired", False)
+    if should_alert:
+        rec["alert_fired"] = True
+    return should_alert
+
+
+def _clear_transient(state: dict, kind: str) -> Optional[dict]:
+    """Reset transient counter on success; return the prior record only if an
+    alert had been fired for it (so the caller can emit a RECOVERED message).
+    """
+    tf = state.get("transient_failures", {})
+    rec = tf.get(kind)
+    if not rec or rec.get("count", 0) == 0:
+        return None
+    prior = dict(rec)
+    tf[kind] = {"count": 0, "first_seen_at": None, "alert_fired": False}
+    return prior if prior.get("alert_fired") else None
+
+
 def _record_registration(state: dict, hotkey_ss58: str, success: bool, detail: str) -> None:
     state.setdefault("registrations", []).append({
         "timestamp": _utcnow_iso(),
@@ -184,6 +213,9 @@ def run(args: argparse.Namespace) -> int:
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     owner_id = os.environ.get("TELEGRAM_OWNER_ID", "")
     label = os.environ.get("AUTO_REREG_LABEL", "miner")  # e.g. "VPS1", "VPS2"
+    # Tolerate transient RPC errors: only alert after N consecutive failures
+    # (default 6 at 5-min cadence = 30 min outage).
+    transient_threshold = int(os.environ.get("AUTO_REREG_TRANSIENT_ALERT_THRESHOLD", "6"))
 
     _log(f"label={label} wallet={wallet_name} hotkey={hotkey_name} netuid={netuid} dry_run={dry_run} enabled={enabled}")
 
@@ -220,28 +252,48 @@ def run(args: argparse.Namespace) -> int:
         return 5
     _log(f"local coldkey={coldkeypub[:8]}...{coldkeypub[-6:]} hotkey={hotkey_pub[:8]}...{hotkey_pub[-6:]}")
 
+    state = _load_state(state_file)
+
     # --- Connect to subtensor + check registration ---
+    # Transient finney RPC flaps happen routinely. Only alert if N consecutive
+    # cycles fail (configurable via AUTO_REREG_TRANSIENT_ALERT_THRESHOLD).
     try:
         subtensor = bt.Subtensor(network="finney")
     except Exception as e:
         _log(f"subtensor connect failed: {e}")
-        _send_telegram(
-            bot_token, owner_id,
-            f"[{label}] [WATCHDOG ERROR] cannot connect to subtensor: {e}",
-        )
+        if _bump_transient(state, "subtensor_connect", transient_threshold):
+            first = state["transient_failures"]["subtensor_connect"].get("first_seen_at")
+            _send_telegram(
+                bot_token, owner_id,
+                f"[{label}] [WATCHDOG ERROR] subtensor unreachable for "
+                f"{transient_threshold} consecutive cycles (since {first}): {e}",
+            )
+        _save_state(state_file, state)
         return 6
 
     try:
         registered = subtensor.is_hotkey_registered_on_subnet(hotkey_ss58=hotkey_pub, netuid=netuid)
     except Exception as e:
         _log(f"is_hotkey_registered_on_subnet failed: {e}")
-        _send_telegram(
-            bot_token, owner_id,
-            f"[{label}] [WATCHDOG ERROR] is_hotkey_registered_on_subnet failed: {e}",
-        )
+        if _bump_transient(state, "is_registered_query", transient_threshold):
+            first = state["transient_failures"]["is_registered_query"].get("first_seen_at")
+            _send_telegram(
+                bot_token, owner_id,
+                f"[{label}] [WATCHDOG ERROR] is_hotkey_registered_on_subnet failed "
+                f"for {transient_threshold} consecutive cycles (since {first}): {e}",
+            )
+        _save_state(state_file, state)
         return 7
 
-    state = _load_state(state_file)
+    # Both RPC calls succeeded — send recovery messages for any prior outages.
+    for kind in ("subtensor_connect", "is_registered_query"):
+        prior = _clear_transient(state, kind)
+        if prior:
+            _send_telegram(
+                bot_token, owner_id,
+                f"[{label}] [WATCHDOG RECOVERED] {kind} ok again "
+                f"(was failing for {prior.get('count')} cycles since {prior.get('first_seen_at')})",
+            )
 
     if registered:
         owner = _hotkey_owner_on_subnet(subtensor, hotkey_pub, netuid)
