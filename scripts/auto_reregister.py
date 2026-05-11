@@ -163,6 +163,109 @@ def _clear_transient(state: dict, kind: str) -> Optional[dict]:
     return prior if prior.get("alert_fired") else None
 
 
+def _eviction_state(state: dict) -> dict:
+    """Return the (mutable) eviction-tracking sub-dict, initializing if absent."""
+    return state.setdefault(
+        "eviction",
+        {
+            "active": False,
+            "started_at": None,
+            "alert_fired": False,
+            "last_failed_reason": None,
+            "last_failed_at": None,
+        },
+    )
+
+
+def _should_alert_eviction(state: dict) -> bool:
+    """Mark an eviction in state; return True only on the cycle that first
+    detects the eviction (so we don't spam Telegram every 5 minutes)."""
+    ev = _eviction_state(state)
+    if not ev.get("active"):
+        ev["active"] = True
+        ev["started_at"] = _utcnow_iso()
+        ev["alert_fired"] = True
+        ev["last_failed_reason"] = None
+        ev["last_failed_at"] = None
+        return True
+    return False
+
+
+def _should_alert_failed_reason(state: dict, reason: str) -> bool:
+    """Dedupe [REREG FAILED] messages by reason within a single eviction
+    episode. First occurrence of a reason alerts; same reason next cycle does
+    not. A different reason alerts again."""
+    ev = _eviction_state(state)
+    if ev.get("last_failed_reason") == reason:
+        return False
+    ev["last_failed_reason"] = reason
+    ev["last_failed_at"] = _utcnow_iso()
+    return True
+
+
+def _clear_eviction(state: dict) -> Optional[dict]:
+    """Reset eviction tracking on confirmed registration. Returns the prior
+    record only if an eviction alert had been fired (caller can emit a
+    [REREG RESOLVED] message)."""
+    ev = state.get("eviction")
+    if not ev or not ev.get("active"):
+        return None
+    prior = dict(ev)
+    state["eviction"] = {
+        "active": False,
+        "started_at": None,
+        "alert_fired": False,
+        "last_failed_reason": None,
+        "last_failed_at": None,
+    }
+    return prior if prior.get("alert_fired") else None
+
+
+def _query_burn_cost_tao(subtensor, netuid: int) -> Optional[float]:
+    """Return burn cost for the given subnet in TAO.
+
+    Tries (in order) the chain's direct storage query, then the dynamic-info
+    object, then the legacy ``get_subnet_burn_cost`` API. The bittensor library
+    has shipped multiple signatures for ``get_subnet_burn_cost`` over the past
+    year (some versions ignore the netuid kwarg and return a global value that
+    is orders of magnitude off), so the direct chain query is the source of
+    truth.
+    """
+    # Method 1: direct chain storage (authoritative).
+    try:
+        raw = subtensor.query_subtensor("Burn", params=[netuid])
+        if raw is not None and hasattr(raw, "value"):
+            return float(raw.value) / 1e9  # RAO -> TAO
+    except Exception as e:
+        _log(f"query_subtensor Burn failed: {e}")
+
+    # Method 2: DynamicInfo / subnet() — works on bt >= 9.x.
+    try:
+        si = subtensor.subnet(netuid=netuid)
+        burn = getattr(si, "burn", None)
+        if burn is not None:
+            if hasattr(burn, "tao"):
+                return float(burn.tao)
+            return float(burn)
+    except Exception as e:
+        _log(f"subnet().burn failed: {e}")
+
+    # Method 3: legacy API — handle both signatures and balance/float return.
+    try:
+        try:
+            bc = subtensor.get_subnet_burn_cost(netuid=netuid)
+        except TypeError:
+            bc = subtensor.get_subnet_burn_cost()
+        if bc is None:
+            return None
+        if hasattr(bc, "tao"):
+            return float(bc.tao)
+        return float(bc)
+    except Exception as e:
+        _log(f"get_subnet_burn_cost (fallback) failed: {e}")
+        return None
+
+
 def _record_registration(state: dict, hotkey_ss58: str, success: bool, detail: str) -> None:
     state.setdefault("registrations", []).append({
         "timestamp": _utcnow_iso(),
@@ -309,6 +412,16 @@ def run(args: argparse.Namespace) -> int:
             )
             return 8
         _log("hotkey REGISTERED + owner-match OK")
+        # If we were previously tracking an eviction, send a one-time resolved
+        # notification and clear the state.
+        prior_ev = _clear_eviction(state)
+        if prior_ev is not None:
+            _send_telegram(
+                bot_token, owner_id,
+                f"[{label}] [REREG RESOLVED] hotkey {hotkey_pub} back on netuid={netuid} "
+                f"(was evicted since {prior_ev.get('started_at')})",
+            )
+        _save_state(state_file, state)
         if args.status:
             mg = subtensor.metagraph(netuid=netuid)
             for uid, hk in enumerate(mg.hotkeys):
@@ -319,31 +432,37 @@ def run(args: argparse.Namespace) -> int:
 
     # --- Eviction detected ---
     _log("EVICTION DETECTED: hotkey is NOT registered on subnet")
-    _send_telegram(
-        bot_token, owner_id,
-        f"[{label}] [EVICTION DETECTED] hotkey {hotkey_pub} no longer on netuid={netuid}; initiating reregister",
-    )
+    # Only alert once per eviction episode (dedupe across the 5-min cron tick).
+    if _should_alert_eviction(state):
+        _send_telegram(
+            bot_token, owner_id,
+            f"[{label}] [EVICTION DETECTED] hotkey {hotkey_pub} no longer on netuid={netuid}; initiating reregister",
+        )
 
     # Rate-limit check
     recent = _regs_in_last_24h(state)
     if recent >= max_regs_per_day:
         _log(f"rate-limited: {recent} regs in last 24h (max {max_regs_per_day})")
-        _send_telegram(
-            bot_token, owner_id,
-            f"[{label}] [REREG RATE-LIMITED] {recent} regs in last 24h; manual intervention required",
-        )
+        if _should_alert_failed_reason(state, f"rate-limited:{recent}"):
+            _send_telegram(
+                bot_token, owner_id,
+                f"[{label}] [REREG RATE-LIMITED] {recent} regs in last 24h; manual intervention required",
+            )
+        _save_state(state_file, state)
         return 9
 
-    # Read burn cost + balance
-    try:
-        burn_cost = subtensor.get_subnet_burn_cost()
-        burn_tao = float(burn_cost) if burn_cost is not None else 0.0
-    except Exception as e:
-        _log(f"get_subnet_burn_cost failed: {e}")
-        _send_telegram(
-            bot_token, owner_id,
-            f"[{label}] [REREG FAILED] cannot read burn cost: {e}",
-        )
+    # Read burn cost + balance. Uses the direct chain storage query rather
+    # than ``get_subnet_burn_cost`` (whose return value has differed by
+    # ~6-7 orders of magnitude across bittensor versions).
+    burn_tao = _query_burn_cost_tao(subtensor, netuid)
+    if burn_tao is None:
+        _log("all burn-cost methods returned None")
+        if _should_alert_failed_reason(state, "burn-cost-unreadable"):
+            _send_telegram(
+                bot_token, owner_id,
+                f"[{label}] [REREG FAILED] cannot read burn cost from chain",
+            )
+        _save_state(state_file, state)
         return 10
 
     tao_usd = _fetch_tao_usd()
@@ -352,10 +471,15 @@ def run(args: argparse.Namespace) -> int:
 
     if burn_usd > burn_ceiling_usd:
         _log(f"burn cost ${burn_usd:.4f} > ceiling ${burn_ceiling_usd}; refusing")
-        _send_telegram(
-            bot_token, owner_id,
-            f"[{label}] [REREG FAILED] burn cost ${burn_usd:.2f} exceeds ceiling ${burn_ceiling_usd:.2f}",
-        )
+        # Round the cost so the dedupe key only changes if the cost moves
+        # materially (e.g. dollars), not every cycle on minor price drift.
+        reason = f"burn-ceiling:${round(burn_usd)}"
+        if _should_alert_failed_reason(state, reason):
+            _send_telegram(
+                bot_token, owner_id,
+                f"[{label}] [REREG FAILED] burn cost ${burn_usd:.2f} exceeds ceiling ${burn_ceiling_usd:.2f}",
+            )
+        _save_state(state_file, state)
         return 11
 
     try:
@@ -366,10 +490,12 @@ def run(args: argparse.Namespace) -> int:
     needed = burn_tao + min_balance_tao
     _log(f"coldkey_balance={balance} TAO; needed={needed}")
     if balance < needed:
-        _send_telegram(
-            bot_token, owner_id,
-            f"[{label}] [REREG FAILED] coldkey balance {balance} TAO < needed {needed:.4f} TAO",
-        )
+        if _should_alert_failed_reason(state, "insufficient-balance"):
+            _send_telegram(
+                bot_token, owner_id,
+                f"[{label}] [REREG FAILED] coldkey balance {balance} TAO < needed {needed:.4f} TAO",
+            )
+        _save_state(state_file, state)
         return 12
 
     if dry_run:
@@ -386,10 +512,12 @@ def run(args: argparse.Namespace) -> int:
     password = os.environ.get(password_env, "") if password_env else ""
     if not password:
         _log(f"password env var {password_env} not set; cannot unlock coldkey")
-        _send_telegram(
-            bot_token, owner_id,
-            f"[{label}] [REREG FAILED] password env {password_env} not set",
-        )
+        if _should_alert_failed_reason(state, "password-env-unset"):
+            _send_telegram(
+                bot_token, owner_id,
+                f"[{label}] [REREG FAILED] password env {password_env} not set",
+            )
+        _save_state(state_file, state)
         return 13
     try:
         wallet.get_coldkey(password=password)
@@ -397,17 +525,21 @@ def run(args: argparse.Namespace) -> int:
         ck_ss58 = wallet.coldkey.ss58_address
         if ck_ss58 != coldkeypub:
             _log(f"decrypted coldkey ss58 mismatch: {ck_ss58} vs {coldkeypub}")
-            _send_telegram(
-                bot_token, owner_id,
-                f"[{label}] [REREG FAILED] decrypted coldkey ss58 mismatch (wrong file?)",
-            )
+            if _should_alert_failed_reason(state, "ss58-mismatch"):
+                _send_telegram(
+                    bot_token, owner_id,
+                    f"[{label}] [REREG FAILED] decrypted coldkey ss58 mismatch (wrong file?)",
+                )
+            _save_state(state_file, state)
             return 14
     except Exception as e:
         _log(f"coldkey unlock failed: {e}")
-        _send_telegram(
-            bot_token, owner_id,
-            f"[{label}] [REREG FAILED] coldkey unlock error: {type(e).__name__}",
-        )
+        if _should_alert_failed_reason(state, f"unlock-error:{type(e).__name__}"):
+            _send_telegram(
+                bot_token, owner_id,
+                f"[{label}] [REREG FAILED] coldkey unlock error: {type(e).__name__}",
+            )
+        _save_state(state_file, state)
         return 15
 
     # --- Do the burned_register ---
@@ -421,20 +553,22 @@ def run(args: argparse.Namespace) -> int:
         )
     except Exception as e:
         _log(f"burned_register raised: {e}\n{traceback.format_exc()}")
-        _send_telegram(
-            bot_token, owner_id,
-            f"[{label}] [REREG FAILED] burned_register exception: {type(e).__name__}: {e}",
-        )
+        if _should_alert_failed_reason(state, f"burned-register-exc:{type(e).__name__}"):
+            _send_telegram(
+                bot_token, owner_id,
+                f"[{label}] [REREG FAILED] burned_register exception: {type(e).__name__}: {e}",
+            )
         _record_registration(state, hotkey_pub, success=False, detail=f"exc:{type(e).__name__}")
         _save_state(state_file, state)
         return 16
 
     if not success:
         _log("burned_register returned False")
-        _send_telegram(
-            bot_token, owner_id,
-            f"[{label}] [REREG FAILED] burned_register returned False",
-        )
+        if _should_alert_failed_reason(state, "burned-register-returned-false"):
+            _send_telegram(
+                bot_token, owner_id,
+                f"[{label}] [REREG FAILED] burned_register returned False",
+            )
         _record_registration(state, hotkey_pub, success=False, detail="returned-false")
         _save_state(state_file, state)
         return 17
@@ -464,14 +598,17 @@ def run(args: argparse.Namespace) -> int:
             f"cost {burn_tao} TAO (${burn_usd:.4f})",
         )
         _record_registration(state, hotkey_pub, success=True, detail=f"uid={new_uid} burn={burn_tao}")
+        # Eviction episode is over — clear tracking ([REREG SUCCESS] already covers resolution).
+        _clear_eviction(state)
         _save_state(state_file, state)
         return 0
     else:
         _log("burned_register reported success but chain still shows unregistered")
-        _send_telegram(
-            bot_token, owner_id,
-            f"[{label}] [REREG FAILED] burned_register OK but chain still shows unregistered",
-        )
+        if _should_alert_failed_reason(state, "chain-unconfirmed"):
+            _send_telegram(
+                bot_token, owner_id,
+                f"[{label}] [REREG FAILED] burned_register OK but chain still shows unregistered",
+            )
         _record_registration(state, hotkey_pub, success=False, detail="chain-unconfirmed")
         _save_state(state_file, state)
         return 18
