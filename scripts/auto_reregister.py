@@ -306,6 +306,13 @@ def run(args: argparse.Namespace) -> int:
     hotkey_name = os.environ.get("AUTO_REREG_HOTKEY_NAME", "")
     netuid = int(os.environ.get("AUTO_REREG_NETUID", "13"))
     password_env = os.environ.get("AUTO_REREG_COLDKEY_PASSWORD_ENV", "")
+    # Optional comma-separated list of additional password env vars to try
+    # if the primary fails. Useful as a defense against a single secret being
+    # corrupted/swapped.
+    password_fallback_envs = [
+        s.strip() for s in os.environ.get("AUTO_REREG_COLDKEY_PASSWORD_FALLBACK_ENVS", "").split(",")
+        if s.strip()
+    ]
     max_regs_per_day = int(os.environ.get("AUTO_REREG_MAX_REGS_PER_DAY", "3"))
     min_balance_tao = float(os.environ.get("AUTO_REREG_MIN_BALANCE_TAO", "0.001"))
     burn_ceiling_usd = float(os.environ.get("AUTO_REREG_BURN_CEILING_USD", "5.00"))
@@ -509,35 +516,61 @@ def run(args: argparse.Namespace) -> int:
         return 0
 
     # --- Unlock coldkey using stored password ---
-    password = os.environ.get(password_env, "") if password_env else ""
-    if not password:
-        _log(f"password env var {password_env} not set; cannot unlock coldkey")
+    # Try the primary env first, then any configured fallbacks. This guards
+    # against a single secret being typo'd / swapped / shell-mangled.
+    candidate_envs = [password_env] + password_fallback_envs
+    candidate_envs = [e for e in candidate_envs if e]
+    if not candidate_envs:
+        _log("no coldkey password env vars configured; cannot unlock")
         if _should_alert_failed_reason(state, "password-env-unset"):
             _send_telegram(
                 bot_token, owner_id,
-                f"[{label}] [REREG FAILED] password env {password_env} not set",
+                f"[{label}] [REREG FAILED] no password env vars configured",
             )
         _save_state(state_file, state)
         return 13
-    try:
-        wallet.get_coldkey(password=password)
-        # Sanity: verify decrypted coldkey matches our pubkey
-        ck_ss58 = wallet.coldkey.ss58_address
+
+    unlocked_via = None
+    last_unlock_err: Optional[Exception] = None
+    last_unlock_err_kind = "none"
+    for env_name in candidate_envs:
+        candidate = os.environ.get(env_name, "")
+        if not candidate:
+            _log(f"password env {env_name} not set; skipping")
+            last_unlock_err_kind = "empty"
+            continue
+        try:
+            wallet.get_coldkey(password=candidate)
+        except Exception as e:
+            _log(f"unlock via {env_name} failed: {type(e).__name__}")
+            last_unlock_err = e
+            last_unlock_err_kind = type(e).__name__
+            continue
+        # Sanity: verify decrypted ss58 matches our pubkey
+        try:
+            ck_ss58 = wallet.coldkey.ss58_address
+        except Exception as e:
+            _log(f"unlock via {env_name} returned but coldkey access raised: {e}")
+            last_unlock_err = e
+            last_unlock_err_kind = type(e).__name__
+            continue
         if ck_ss58 != coldkeypub:
-            _log(f"decrypted coldkey ss58 mismatch: {ck_ss58} vs {coldkeypub}")
-            if _should_alert_failed_reason(state, "ss58-mismatch"):
-                _send_telegram(
-                    bot_token, owner_id,
-                    f"[{label}] [REREG FAILED] decrypted coldkey ss58 mismatch (wrong file?)",
-                )
-            _save_state(state_file, state)
-            return 14
-    except Exception as e:
-        _log(f"coldkey unlock failed: {e}")
-        if _should_alert_failed_reason(state, f"unlock-error:{type(e).__name__}"):
+            _log(f"unlock via {env_name}: ss58 mismatch ({ck_ss58} vs {coldkeypub}); trying next")
+            last_unlock_err_kind = "ss58-mismatch"
+            continue
+        unlocked_via = env_name
+        _log(f"coldkey unlocked via {env_name}")
+        break
+
+    if unlocked_via is None:
+        reason = f"unlock-exhausted:{last_unlock_err_kind}"
+        _log(f"all {len(candidate_envs)} candidate password envs failed: {candidate_envs}")
+        if _should_alert_failed_reason(state, reason):
+            attempted = ",".join(candidate_envs)
             _send_telegram(
                 bot_token, owner_id,
-                f"[{label}] [REREG FAILED] coldkey unlock error: {type(e).__name__}",
+                f"[{label}] [REREG FAILED] coldkey unlock failed for all candidates "
+                f"({attempted}); last_error={last_unlock_err_kind}",
             )
         _save_state(state_file, state)
         return 15
