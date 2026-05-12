@@ -447,6 +447,7 @@ class Miner:
             usernames: typing.Optional[typing.List[str]] = []
             keywords: typing.Optional[typing.List[str]] = []
             url: typing.Optional[str] = None
+            subreddit: typing.Optional[str] = None
 
             data_source: DataSource
             if job_request.job.platform == "x":
@@ -460,12 +461,8 @@ class Miner:
                 data_source = DataSource.REDDIT
                 rd_job: OnDemandJobPayloadReddit = job_request.job
                 usernames = rd_job.usernames
-
-                if rd_job.subreddit:
-                    keywords = [rd_job.subreddit]
-
-                if rd_job.keywords:
-                    keywords.extend(rd_job.keywords)
+                keywords = rd_job.keywords
+                subreddit = rd_job.subreddit
 
             # process
             synapse_resp = await self.loop_poll_on_demand_active_jobs(
@@ -485,6 +482,7 @@ class Miner:
                     keyword_mode=job_request.keyword_mode,
                     usernames=usernames if usernames is not None else [],
                     keywords=keywords if keywords is not None else [],
+                    subreddit=subreddit,
                     url=url,
                     data=[],
                 ),
@@ -750,11 +748,9 @@ class Miner:
                     return synapse
 
                 data = await scraper.on_demand_scrape(
-                    usernames=synapse.usernames,
-                    subreddit=synapse.keywords[0] if synapse.keywords else None,
-                    keywords=(
-                        synapse.keywords[1:] if len(synapse.keywords) > 1 else None
-                    ),
+                    usernames=synapse.usernames or None,
+                    subreddit=synapse.subreddit,
+                    keywords=synapse.keywords or None,
                     keyword_mode=synapse.keyword_mode,
                     start_datetime=start_dt,
                     end_datetime=end_dt,
