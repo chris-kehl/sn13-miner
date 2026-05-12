@@ -117,6 +117,14 @@ class OnDemandRequest(BaseProtocol):
         max_length=5
     )
 
+    subreddit: Optional[str] = Field(
+        default=None,
+        description=(
+            "Reddit-only: target subreddit (without 'r/'). "
+            "When None and keywords are provided, the Reddit scraper performs a global keyword search."
+        ),
+    )
+
     url: Optional[str] = Field(
         default=None,
         description="Single URL for URL search mode (X or YouTube)"

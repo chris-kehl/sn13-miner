@@ -2,6 +2,7 @@ import asyncio
 import aiohttp
 import traceback
 import datetime as dt
+import urllib.parse
 import bittensor as bt
 from typing import List, Optional
 from common.data import DataEntity, DataLabel, DataSource
@@ -168,7 +169,7 @@ class RedditJsonScraper(Scraper):
     async def on_demand_scrape(
         self,
         usernames: List[str] = None,
-        subreddit: str = "all",
+        subreddit: Optional[str] = None,
         keywords: List[str] = None,
         keyword_mode: KeywordMode = "all",
         start_datetime: dt.datetime = None,
@@ -180,7 +181,8 @@ class RedditJsonScraper(Scraper):
 
         Args:
             usernames: List of target usernames - content from any of these users will be included (OR logic)
-            subreddit: Target specific subreddit (without r/ prefix)
+            subreddit: Target specific subreddit (without r/ prefix). When None and keywords are provided,
+                a global Reddit search is performed across all subreddits.
             keywords: List of keywords to search for
             keyword_mode: "any" (OR logic) or "all" (AND logic) for keyword matching
             start_datetime: Earliest datetime for content (UTC)
@@ -191,9 +193,9 @@ class RedditJsonScraper(Scraper):
             List of DataEntity objects matching the criteria
         """
 
-        # Return empty list if all key search parameters are None
-        if all(param is None for param in [usernames, keywords, start_datetime, end_datetime]) and subreddit == "all":
-            bt.logging.trace("All search parameters are None, returning empty list")
+        # Return empty list when there's literally nothing to search for
+        if not usernames and not keywords and not subreddit:
+            bt.logging.trace("on_demand_scrape: no usernames/keywords/subreddit; returning empty list")
             return []
 
         bt.logging.trace(
@@ -233,37 +235,90 @@ class RedditJsonScraper(Scraper):
                             bt.logging.warning(f"Failed to scrape user '{username}': {e}")
                             continue
 
-                # Case 2: Search by subreddit (with optional keywords)
+                # Case 2: Search by subreddit and/or keywords
                 else:
-                    subreddit_name = subreddit.removeprefix("r/") if subreddit.startswith('r/') else subreddit
-
-                    # If we have keywords, use Reddit's search functionality
-                    # raw_json=1 returns unescaped text to match PRAW output
+                    # Build URL-encoded search query (if keywords provided)
+                    search_query: Optional[str] = None
                     if keywords:
                         if keyword_mode == "all":
-                            search_query = ' AND '.join(f'"{keyword}"' for keyword in keywords)
+                            search_query = " AND ".join(f'"{kw}"' for kw in keywords)
                         else:  # keyword_mode == "any"
-                            search_query = ' OR '.join(f'"{keyword}"' for keyword in keywords)
+                            search_query = " OR ".join(f'"{kw}"' for kw in keywords)
 
-                        url = f"{self.BASE_URL}/r/{subreddit_name}/search.json?q={search_query}&restrict_sr=1&limit={limit}&sort=new&raw_json=1"
-                    else:
-                        # No keywords, just get recent posts
-                        url = f"{self.BASE_URL}/r/{subreddit_name}/new.json?limit={limit}&raw_json=1"
+                    candidate_urls: List[str] = []
 
-                    posts = await self._fetch_posts(session, url)
-
-                    for post_data in posts:
-                        # Check if it's a post or comment based on kind
-                        kind = post_data.get("kind", "")
-                        if kind == "t3":  # Post
-                            content = self._parse_post(post_data)
-                        elif kind == "t1":  # Comment
-                            content = self._parse_comment(post_data)
+                    if subreddit:
+                        # Explicit subreddit specified — restrict search to it
+                        subreddit_name = (
+                            subreddit.removeprefix("r/")
+                            if subreddit.startswith("r/")
+                            else subreddit
+                        )
+                        if search_query:
+                            encoded_q = urllib.parse.quote_plus(search_query)
+                            candidate_urls.append(
+                                f"{self.BASE_URL}/r/{subreddit_name}/search.json"
+                                f"?q={encoded_q}&restrict_sr=1&limit={limit}&sort=new&raw_json=1"
+                            )
                         else:
-                            content = self._parse_post(post_data)  # Default to post parsing
+                            candidate_urls.append(
+                                f"{self.BASE_URL}/r/{subreddit_name}/new.json?limit={limit}&raw_json=1"
+                            )
+                    elif search_query:
+                        # No subreddit — global Reddit search across all subreddits.
+                        encoded_q = urllib.parse.quote_plus(search_query)
+                        candidate_urls.append(
+                            f"{self.BASE_URL}/search.json"
+                            f"?q={encoded_q}&limit={limit}&sort=new&type=link&raw_json=1"
+                        )
 
-                        if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, end_datetime):
-                            contents.append(content)
+                        # Fallback: if the first keyword looks like a valid subreddit name
+                        # (single token, no special chars), also try treating it as a subreddit.
+                        # Many on-demand jobs send the subreddit name as keywords[0] with subreddit=None.
+                        if keywords:
+                            first_kw = (keywords[0] or "").strip()
+                            if (
+                                first_kw
+                                and " " not in first_kw
+                                and '"' not in first_kw
+                                and "/" not in first_kw
+                                and len(first_kw) <= 50
+                            ):
+                                sr_name = (
+                                    first_kw.removeprefix("r/")
+                                    if first_kw.startswith("r/")
+                                    else first_kw
+                                )
+                                candidate_urls.append(
+                                    f"{self.BASE_URL}/r/{sr_name}/new.json?limit={limit}&raw_json=1"
+                                )
+
+                    seen_urls = set()
+                    for url in candidate_urls:
+                        if url in seen_urls:
+                            continue
+                        seen_urls.add(url)
+
+                        posts = await self._fetch_posts(session, url)
+
+                        for post_data in posts:
+                            # Check if it's a post or comment based on kind
+                            kind = post_data.get("kind", "")
+                            if kind == "t3":  # Post
+                                content = self._parse_post(post_data)
+                            elif kind == "t1":  # Comment
+                                content = self._parse_comment(post_data)
+                            else:
+                                content = self._parse_post(post_data)  # Default to post parsing
+
+                            if content and self._matches_criteria(
+                                content, keywords, keyword_mode, start_datetime, end_datetime
+                            ):
+                                contents.append(content)
+
+                        # If we already collected enough items, stop trying fallbacks
+                        if len(contents) >= limit:
+                            break
 
         except Exception as e:
             bt.logging.error(f"Failed to perform on-demand scrape: {e}")
