@@ -2,6 +2,7 @@
 # data_clawd - SN13 Bittensor miner startup script (Hetzner VPS)
 export PYTHONPATH=$HOME/data-universe
 cd $HOME/data-universe
+source $HOME/data-universe/venv/bin/activate
 set -a && source .env && set +a
 exec python3 neurons/miner_delisting_safe.py \
   --wallet.name validator \
