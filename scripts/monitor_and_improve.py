@@ -276,6 +276,62 @@ def restart_miner():
     log("Restarted sn13-miner via pm2.")
 
 
+def run_s3_validation() -> dict:
+    """Run S3 validation test and return results."""
+    try:
+        # Import the validation test module
+        sys.path.insert(0, str(Path(__file__).parent))
+        from s3_validation_test import (
+            load_scraping_config, analyze_database, check_scraping_config_coverage,
+            simulate_validation_metrics, calculate_effective_size
+        )
+        
+        # Load configuration
+        config = load_scraping_config(str(CFG_PATH))
+        if not config:
+            return {"error": "Could not load scraping configuration"}
+        
+        # Analyze database
+        db_stats, label_stats = analyze_database(DB_PATH)
+        if db_stats is None:
+            return {"error": "Could not analyze database"}
+        
+        # Check coverage
+        coverage = check_scraping_config_coverage(config)
+        
+        # Simulate validation metrics
+        validation_metrics = simulate_validation_metrics(db_stats, label_stats)
+        
+        # Calculate effective size
+        avg_job_coverage = (coverage.get('reddit_coverage', 0) + coverage.get('x_coverage', 0)) / 2 if coverage else 0
+        effective_size = calculate_effective_size(db_stats, avg_job_coverage * 100)
+        
+        # Determine issues
+        issues = []
+        if validation_metrics.get("duplicate_rate", 0) > 5.0:
+            issues.append(f"High duplicate rate: {validation_metrics.get('duplicate_rate', 0):.1f}%")
+        if validation_metrics.get("job_match_rate", 0) < 95.0:
+            issues.append(f"Low job match rate: {validation_metrics.get('job_match_rate', 0):.1f}%")
+        if validation_metrics.get("scraper_success_rate", 0) < 80.0:
+            issues.append(f"Low scraper success rate: {validation_metrics.get('scraper_success_rate', 0):.1f}%")
+        if avg_job_coverage < 0.8:
+            issues.append(f"Low job coverage: {avg_job_coverage*100:.1f}%")
+        
+        return {
+            "total_entities": sum([s.get("count", 0) for s in db_stats.values()]),
+            "reddit_coverage": coverage.get('reddit_coverage', 0) if coverage else 0,
+            "x_coverage": coverage.get('x_coverage', 0) if coverage else 0,
+            "duplicate_rate": validation_metrics.get('duplicate_rate', 0),
+            "job_match_rate": validation_metrics.get('job_match_rate', 0),
+            "scraper_success_rate": validation_metrics.get('scraper_success_rate', 0),
+            "effective_size_mb": effective_size.get('effective_size_mb', 0),
+            "issues": issues,
+            "is_valid": len(issues) == 0
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
+
 def write_report(report: dict):
     ts = dt.datetime.now().strftime("%Y%m%d_%H%M")
     path = REPORT_DIR / f"report_{ts}.json"
@@ -339,7 +395,19 @@ def main():
     else:
         log("  Config unchanged — no improvements needed.")
 
-    # 5. Alert conditions
+    # 5. Run S3 validation test
+    log("Running S3 validation test...")
+    s3_validation = run_s3_validation()
+    if "error" not in s3_validation:
+        log(f"  S3 validation: entities={s3_validation.get('total_entities', 0)}, "
+            f"coverage={s3_validation.get('reddit_coverage', 0)*100:.0f}%/{s3_validation.get('x_coverage', 0)*100:.0f}%, "
+            f"valid={s3_validation.get('is_valid', False)}")
+        if s3_validation.get("issues"):
+            log(f"  S3 issues: {s3_validation.get('issues', [])}")
+    else:
+        log(f"  S3 validation error: {s3_validation.get('error')}")
+
+    # 6. Alert conditions
     alerts = []
     if isinstance(meta, dict) and "incentive" in meta:
         if meta["incentive"] == 0.0:
@@ -352,11 +420,21 @@ def main():
         alerts.append(f"ALERT: {feedback['rate_limits']} Reddit rate limits — cadence too aggressive")
     if feedback["recent_errors"]:
         alerts.append(f"ERRORS in logs: {feedback['recent_errors']}")
+    
+    # S3 validation alerts
+    if isinstance(s3_validation, dict) and not s3_validation.get("is_valid", True):
+        issues = s3_validation.get("issues", [])
+        if issues:
+            alerts.append(f"ALERT: S3 validation issues detected: {issues}")
+        if s3_validation.get("duplicate_rate", 0) > 5.0:
+            alerts.append(f"ALERT: High duplicate rate ({s3_validation.get('duplicate_rate', 0):.1f}%) — implement deduplication")
+        if s3_validation.get("job_match_rate", 0) < 95.0:
+            alerts.append(f"ALERT: Low job match rate ({s3_validation.get('job_match_rate', 0):.1f}%) — review data labels")
 
     for alert in alerts:
         log(f"  *** {alert}")
 
-    # 6. Write report
+    # 7. Write report
     report = {
         "timestamp": dt.datetime.now().isoformat(),
         "metagraph": meta,
@@ -365,6 +443,7 @@ def main():
         "apify": apify,
         "config_changes": all_changes,
         "alerts": alerts,
+        "s3_validation": s3_validation,
     }
     write_report(report)
     log(f"  Report saved to {REPORT_DIR}")
