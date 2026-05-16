@@ -15,7 +15,7 @@
 
 ## 🔐 Security Notice
 
-**IMPORTANT**: This repository requires sensitive configuration via environment variables. See [SECURITY.md](SECURITY.md) for detailed security guidelines.
+**IMPORTANT**: This repository requires sensitive configuration via environment variables.
 
 Quick start:
 ```bash
