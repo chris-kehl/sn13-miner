@@ -119,10 +119,11 @@ def build_report(report_type: str) -> str:
 
 
 def send_telegram(message: str):
-    token   = CONFIG["telegram_bot_token"]
-    chat_id = CONFIG["telegram_chat_id"]
-    if token == "YOUR_BOT_TOKEN_HERE" or chat_id == "YOUR_CHAT_ID_HERE":
-        print("⚠️  Telegram not configured. Set token and chat_id in config.json")
+    import os
+    token   = os.getenv("TELEGRAM_BOT_TOKEN", CONFIG.get("telegram_bot_token", ""))
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", CONFIG.get("telegram_chat_id", ""))
+    if not token or not chat_id or token == "YOUR_BOT_TOKEN_HERE" or chat_id == "YOUR_CHAT_ID_HERE":
+        print("⚠️  Telegram not configured. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables")
         print("\n--- REPORT PREVIEW ---\n")
         # Strip markdown for plain preview
         print(message.replace("*", "").replace("`", "").replace("_", ""))

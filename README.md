@@ -13,6 +13,17 @@
 ---
 </div>
 
+## 🔐 Security Notice
+
+**IMPORTANT**: This repository requires sensitive configuration via environment variables. See [SECURITY.md](SECURITY.md) for detailed security guidelines.
+
+Quick start:
+```bash
+cp .env.example .env
+# Edit .env with your credentials
+export $(cat .env | xargs)
+```
+
 ---
 
 # MUST READ: Miner Data Compliance Policy

@@ -13,19 +13,21 @@ import subprocess
 from pathlib import Path
 from collections import Counter, defaultdict
 
-sys.path.insert(0, "/Users/chriskehl/data-universe")
-os.chdir("/Users/chriskehl/data-universe")
+# Add the parent directory to path for imports
+sys.path.insert(0, str(Path(__file__).parent.parent))
+os.chdir(Path(__file__).parent.parent)
 
 import urllib.request
 import bittensor as bt
 
 # ── Config ────────────────────────────────────────────────────────────────────
-HOTKEY    = "5CFK5sbPBzge4m286TcXe5hm6jb23az2dwWAUtVxwPQHtrG5"
-NETUID    = 13
-DB_PATH   = "/Volumes/myDrive/AI/sn13-miner/SqliteMinerStorage.sqlite"
-LOG_PATH  = Path.home() / ".pm2/logs/sn13-miner-out.log"
-ERR_PATH  = Path.home() / ".pm2/logs/sn13-miner-error.log"
-CFG_PATH  = Path("/Users/chriskehl/data-universe/scraping/config/scraping_config.json")
+# Load from environment variables or use defaults
+HOTKEY    = os.getenv("MINER_HOTKEY", "")
+NETUID    = int(os.getenv("MINER_NETUID", "13"))
+DB_PATH   = os.getenv("MINER_DB_PATH", str(Path.home() / "SqliteMinerStorage.sqlite"))
+LOG_PATH  = Path(os.getenv("MINER_LOG_PATH", str(Path.home() / ".pm2/logs/sn13-miner-out.log")))
+ERR_PATH  = Path(os.getenv("MINER_ERR_PATH", str(Path.home() / ".pm2/logs/sn13-miner-error.log")))
+CFG_PATH  = Path(os.getenv("MINER_CFG_PATH", str(Path(__file__).parent.parent / "scraping/config/scraping_config.json")))
 REPORT_DIR = Path("/Volumes/myDrive/AI/sn13-miner/reports")
 REPORT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -83,6 +85,8 @@ def get_db_stats() -> dict:
 
 
 def get_metagraph_stats() -> dict:
+    if not HOTKEY:
+        return {"error": "MINER_HOTKEY environment variable not set"}
     try:
         sub = bt.subtensor(network="finney")
         meta = sub.metagraph(netuid=NETUID)

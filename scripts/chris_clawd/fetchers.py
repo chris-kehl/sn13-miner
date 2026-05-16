@@ -7,17 +7,22 @@ import subprocess
 import urllib.request
 import urllib.parse
 import datetime as dt
+import os
 from pathlib import Path
 
-CONFIG = json.loads((Path(__file__).parent / "config.json").read_text())
+# Load configuration from environment variables
+CONFIG = {
+    "location": os.getenv("CHRIS_CLAWD_LOCATION", ""),
+    "newsapi_key": os.getenv("NEWSAPI_KEY", ""),
+}
 
 
 # ── Weather ───────────────────────────────────────────────────────────────────
 
 def get_weather() -> str:
     loc = CONFIG.get("location", "")
-    if not loc or loc == "YOUR_CITY_OR_ZIP":
-        return "⚠️ Set your city in config.json → location"
+    if not loc:
+        return "⚠️ Set CHRIS_CLAWD_LOCATION environment variable"
     location = urllib.parse.quote(loc)
     for fmt in ["4", "3"]:
         try:
@@ -186,16 +191,17 @@ def get_stock_futures() -> dict:
 def get_wallet_balance(tao_usd_price: float) -> dict:
     try:
         import sys
-        sys.path.insert(0, "/Users/chriskehl/data-universe")
+        import os
+        # Add parent directory to path for imports
+        sys.path.insert(0, str(Path(__file__).parent.parent.parent))
         import bittensor as bt
+        
+        # Load from environment variables
+        netuid = int(os.getenv("MINER_NETUID", "13"))
+        hk = os.getenv("MINER_HOTKEY", "")
+        
         sub  = bt.subtensor(network="finney")
-        meta = sub.metagraph(netuid=CONFIG["netuid"])
-        hk   = CONFIG["bittensor_hotkey"]
-        ck   = CONFIG["bittensor_coldkey"]
-
-        # Free balance on coldkey
-        balance = sub.get_balance(ck)
-        free_tao = float(balance)
+        meta = sub.metagraph(netuid=netuid)
 
         # Staked balance
         stake = 0.0
@@ -210,13 +216,8 @@ def get_wallet_balance(tao_usd_price: float) -> dict:
             incentive = emission = 0.0
             rank = total = 0
 
-        total_tao = free_tao + stake
-        total_usd = total_tao * tao_usd_price
         return {
-            "free_tao": round(free_tao, 4),
             "staked_tao": round(stake, 4),
-            "total_tao": round(total_tao, 4),
-            "total_usd": round(total_usd, 2),
             "incentive": round(incentive, 6),
             "rank": rank,
             "total_miners": total,
