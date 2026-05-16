@@ -92,6 +92,56 @@ Integrated S3 validation testing into the existing monitoring script:
 - Adds S3 validation alerts to monitoring alerts
 - Includes S3 validation results in monitoring reports
 - Provides actionable recommendations based on validation results
+- **Actively improves miner score** by taking corrective actions based on S3 validation results
+
+### Active Score Improvement Features
+The `monitor_and_improve.py` script now actively improves your miner score by taking the following actions based on S3 validation results:
+
+#### 1. Duplicate Rate Management
+- **Problem**: High duplicate rate (>5%) reduces validation score
+- **Action**: Automatically increases Reddit scraping cadence (less frequent scraping) to reduce duplicates
+- **Impact**: Improves job match rate and validation compliance
+
+#### 2. Data Volume Optimization
+- **Problem**: Low data volume (<50,000 entities) results in lower effective size
+- **Action**: Automatically increases `max_data_entities` by 25% (up to 200) for all scrapers
+- **Impact**: Increases total data collected, boosting effective size for competition scoring
+
+#### 3. Job Match Rate Improvement
+- **Problem**: Low job match rate (<95%) means data doesn't align with validator requests
+- **Action**: Reduces `max_age_hint_minutes` to collect fresher, more relevant data
+- **Impact**: Better alignment with current validator job requirements
+
+#### 4. Coverage Enhancement
+- **Problem**: Missing high-value sources reduces job coverage
+- **Action**: Automatically adds missing high-value Reddit subreddits and X hashtags
+- **Impact**: Increases coverage ratio, which quadratically boosts effective size
+
+#### 5. Critical Rank Recovery
+- **Problem**: Rank in bottom 20% risks delisting
+- **Action**: Aggressively increases `max_data_entities` by 50 (up to 250) for rapid volume boost
+- **Impact**: Rapid data volume increase to climb out of bottom 20%
+
+### How It Works
+1. **Monitoring Cycle**: Script runs every 30 minutes via cron
+2. **S3 Validation**: Evaluates current performance against validation criteria
+3. **Issue Detection**: Identifies specific problems (duplicates, low volume, etc.)
+4. **Automatic Correction**: Adjusts scraping configuration to address issues
+5. **Miner Restart**: Applies changes by restarting the miner with new configuration
+6. **Continuous Improvement**: Repeats cycle to continuously optimize performance
+
+### Score Improvement Metrics
+The script directly impacts the following S3 validation metrics:
+
+| Metric | Target | Action Taken |
+|--------|--------|--------------|
+| Duplicate Rate | ≤5% | Increase cadence if >5% |
+| Data Volume | >50,000 entities | Increase max_data_entities |
+| Job Match Rate | ≥95% | Reduce max_age_hint_minutes |
+| Coverage | >80% | Add missing high-value sources |
+| Effective Size | Maximize | All of the above |
+
+This active improvement loop ensures your miner continuously adapts to validation requirements and maximizes its ranking potential.
 
 ### Environment Variable Support
 All scripts now support environment variables for configuration:
@@ -134,6 +184,33 @@ These improvements should significantly boost your miner ranking by:
 3. **Better Validation Compliance**: S3 validation testing framework
 4. **Enhanced Security**: Proper credential management
 5. **Automated Optimization**: Integrated monitoring and improvement
+6. **Active Score Improvement**: Automatic corrective actions based on S3 validation results
+
+### How monitor_and_improve.py Improves Your Score
+
+The script actively improves your miner ranking through a continuous feedback loop:
+
+**Step 1: Monitor** (Every 30 minutes)
+- Checks metagraph status (rank, incentive, emission)
+- Analyzes database statistics (entity count, size)
+- Parses logs for errors and rate limits
+- Runs S3 validation test
+
+**Step 2: Analyze** (Automatic)
+- Identifies issues: high duplicate rate, low data volume, poor job match
+- Calculates effective size and coverage
+- Compares against validation thresholds
+
+**Step 3: Improve** (Automatic)
+- Adjusts scraping cadence to reduce duplicates
+- Increases max_data_entities to boost volume
+- Reduces max_age_hint_minutes for fresher data
+- Adds missing high-value sources
+- Saves configuration and restarts miner
+
+**Step 4: Validate** (Next cycle)
+- Measures improvement in next monitoring cycle
+- Continues optimization until targets are met
 
 With these changes, your miner should move from rank 221 toward the target rank of 199 or above to avoid delisting.
 
