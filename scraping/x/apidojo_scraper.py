@@ -7,7 +7,7 @@ from common.data import DataEntity, DataLabel, DataSource
 from common.protocol import KeywordMode
 from common.date_range import DateRange
 from scraping.scraper import ScrapeConfig, Scraper, ValidationResult
-from scraping.apify import ActorRunner, RunConfig
+from scraping.apify import ActorRunner, RunConfig, ApifyBudgetExceeded
 from scraping.x.model import XContent
 from scraping.x import utils
 import datetime as dt
@@ -360,6 +360,9 @@ class ApiDojoTwitterScraper(Scraper):
         # Run the Actor and retrieve the scraped data
         try:
             dataset: List[dict] = await self.runner.run(run_config, run_input)
+        except ApifyBudgetExceeded as e:
+            bt.logging.warning(f"Skipped on-demand Twitter scrape because paid actors are disabled: {e}")
+            return []
         except Exception as e:
             bt.logging.exception(f"Failed to scrape tweets using query {query}: {str(e)}")
             return []
