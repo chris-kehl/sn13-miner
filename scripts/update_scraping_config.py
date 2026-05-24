@@ -501,6 +501,53 @@ def _split_entries(entries: list) -> tuple[list, list, list, dict]:
     )
 
 
+# Discord-recommended primary desirability source. Options:
+#   total  - read dynamic_desirability/total.json (full validator aggregate).
+#            This is the SN13 community-recommended setting because the
+#            per-hotkey miner endpoint can return a very sparse personalised
+#            list (e.g. 1 X label / 1 X keyword) while total.json contains the
+#            full ~680-entry validator aggregate.
+#   api    - call /dynamic-desirability/miner/get-latest-list (legacy).
+#   merge  - call the API and supplement with total.json entries for
+#            platforms/categories where the API came back thin.
+DESIRABILITY_SOURCE = os.getenv("DD_DESIRABILITY_SOURCE", "total").lower()
+# When merging or falling back, only ``total.json`` entries with weight >=
+# this threshold are considered, so we don't dilute the portfolio with low-DD
+# noise. Default 0.0 means "take everything".
+TOTAL_MIN_WEIGHT = float(os.getenv("DD_TOTAL_MIN_WEIGHT", "0.0"))
+# When the API path is selected, fall back to total.json if it produces fewer
+# than this many X labels+keywords (likely indicates a personalised list).
+API_X_MIN_ENTRIES = int(os.getenv("DD_API_X_MIN_ENTRIES", "5"))
+
+
+def _filter_total_by_weight(entries: list, min_weight: float) -> list:
+    if min_weight <= 0:
+        return entries
+    return [e for e in entries if _entry_weight(e) >= min_weight]
+
+
+def _merge_entries(primary: list, supplement: list) -> list:
+    """Append entries from ``supplement`` whose ``(platform, label|keyword)``
+    key is not already present in ``primary``. Preserves primary ordering /
+    weights (primary entries always win on conflict)."""
+    seen = set()
+    for entry in primary:
+        p = _entry_params(entry)
+        platform = (p.get("platform") or "").lower()
+        key = (platform, p.get("label"), p.get("keyword"))
+        seen.add(key)
+    merged = list(primary)
+    for entry in supplement:
+        p = _entry_params(entry)
+        platform = (p.get("platform") or "").lower()
+        key = (platform, p.get("label"), p.get("keyword"))
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(entry)
+    return merged
+
+
 def main() -> int:
     old_hash = None
     if CONFIG_PATH.exists():
@@ -510,28 +557,99 @@ def main() -> int:
         except Exception:
             pass
 
-    try:
-        entries = asyncio.run(_fetch_desirability_entries())
-        reddit_labels, x_labels, x_keywords, reddit_weights = _split_entries(entries)
-        if not reddit_labels:
-            raise ValueError("API returned empty label list")
-        print(
-            "[update_config] Fetched "
-            f"{len(reddit_labels)} Reddit labels, {len(x_labels)} X labels, "
-            f"{len(x_keywords)} X keywords from desirability API"
-        )
-    except Exception as e:
+    entries: list | None = None
+    source_used: str = ""
+
+    if DESIRABILITY_SOURCE == "total":
         if TOTAL_JSON.exists():
-            print(f"[update_config] API fetch failed ({e}) - using cached total.json")
-            entries = _entries_from_total()
-            reddit_labels, x_labels, x_keywords, reddit_weights = _split_entries(entries)
-        elif CONFIG_PATH.exists():
-            print(f"[update_config] API fetch failed ({e}) - preserving existing config")
-            return 0
-        else:
-            print(f"[update_config] API fetch failed ({e}) - using default.json")
+            entries = _filter_total_by_weight(
+                _entries_from_total(), TOTAL_MIN_WEIGHT
+            )
+            source_used = "total.json"
+        elif DEFAULT_JSON.exists():
             entries = _entries_from_default()
-            reddit_labels, x_labels, x_keywords, reddit_weights = _split_entries(entries)
+            source_used = "default.json"
+            print(
+                "[update_config] total.json missing - falling back to default.json"
+            )
+        else:
+            print("[update_config] no local DD files found - trying API")
+
+    if entries is None and DESIRABILITY_SOURCE in ("total", "api", "merge"):
+        try:
+            api_entries = asyncio.run(_fetch_desirability_entries())
+            if not api_entries:
+                raise ValueError("API returned empty list")
+            if DESIRABILITY_SOURCE == "merge" and TOTAL_JSON.exists():
+                total_entries = _filter_total_by_weight(
+                    _entries_from_total(), TOTAL_MIN_WEIGHT
+                )
+                entries = _merge_entries(api_entries, total_entries)
+                source_used = "api+total.json"
+            else:
+                entries = api_entries
+                source_used = "api"
+                if DESIRABILITY_SOURCE == "api":
+                    # Auto-supplement if API came back thin on X (very common
+                    # for hotkeys without explicit X allocations on Gravity).
+                    x_count = sum(
+                        1
+                        for e in api_entries
+                        if (_entry_params(e).get("platform") or "").lower() == "x"
+                    )
+                    if x_count < API_X_MIN_ENTRIES and TOTAL_JSON.exists():
+                        total_entries = _filter_total_by_weight(
+                            _entries_from_total(), TOTAL_MIN_WEIGHT
+                        )
+                        entries = _merge_entries(api_entries, total_entries)
+                        source_used = f"api+total.json (api had only {x_count} X entries)"
+        except Exception as e:
+            if TOTAL_JSON.exists():
+                print(
+                    f"[update_config] API fetch failed ({e}) - using cached total.json"
+                )
+                entries = _filter_total_by_weight(
+                    _entries_from_total(), TOTAL_MIN_WEIGHT
+                )
+                source_used = "total.json (api failed)"
+            elif CONFIG_PATH.exists():
+                print(
+                    f"[update_config] API fetch failed ({e}) - preserving existing config"
+                )
+                return 0
+            else:
+                print(
+                    f"[update_config] API fetch failed ({e}) - using default.json"
+                )
+                entries = _entries_from_default()
+                source_used = "default.json (api failed)"
+
+    if entries is None:
+        print(
+            "[update_config] no desirability source available - preserving existing config"
+        )
+        return 0
+
+    reddit_labels, x_labels, x_keywords, reddit_weights = _split_entries(entries)
+    if not reddit_labels:
+        # Last-ditch supplement if whatever source we picked produced no Reddit.
+        if TOTAL_JSON.exists():
+            entries = _merge_entries(entries, _entries_from_total())
+            reddit_labels, x_labels, x_keywords, reddit_weights = _split_entries(
+                entries
+            )
+            source_used = f"{source_used}+total.json (no reddit labels)"
+        if not reddit_labels:
+            print(
+                "[update_config] no Reddit labels resolved - preserving existing config"
+            )
+            return 0
+
+    print(
+        "[update_config] Resolved "
+        f"{len(reddit_labels)} Reddit labels, {len(x_labels)} X labels, "
+        f"{len(x_keywords)} X keywords from {source_used}"
+    )
 
     upload_stats = _load_upload_yield_stats(entries)
     reddit_labels = _select_reddit_portfolio(
