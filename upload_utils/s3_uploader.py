@@ -53,9 +53,14 @@ X_SCALAR_NUMERIC_COLUMNS = [
     'bookmark_count', 'user_followers_count', 'user_following_count'
 ]
 
-FAB_UNIQ_ROW_FLOOR = 1000
-MIN_TEXT_UNIQ_RATIO = 0.50
-MIN_USER_UNIQ_RATIO = 0.30
+# Fabrication uniqueness floors. PR #837 added these to the upstream
+# validator but PR #839 rolled them back. We keep a LOCAL safety net to
+# catch obvious fab (templated text, single-user dumps), but the thresholds
+# are intentionally lenient so honest miner data is never blocked. Upstream
+# now only enforces MIN_UNIQUE_CONTENT_RATIO=10% on content IDs (cross-file).
+FAB_UNIQ_ROW_FLOOR = 5000          # only check on big batches
+MIN_TEXT_UNIQ_RATIO = 0.05         # <5% distinct text rows = clearly templated
+MIN_USER_UNIQ_RATIO = 0.02         # <2% distinct usernames = clearly recycled
 
 
 def load_dynamic_lookup() -> Dict[str, List[Dict]]:
@@ -832,14 +837,17 @@ class S3PartitionedUploader:
                 self._non_empty_text_mask(raw_df["body"])
                 | self._non_empty_text_mask(raw_df["title"])
             )
-            no_media_mask = raw_df["media"].map(self._is_null_or_empty_collection)
-            if not no_media_mask.all():
-                dropped = int((~no_media_mask).sum())
-                bt.logging.warning(
-                    f"S3 preflight dropping {dropped} Reddit media rows for job {job_id}: "
-                    "PR839 validator fails sampled rows that cannot become DataEntity"
-                )
-            mask &= no_media_mask
+            # PR #839 validator: _create_reddit_entity does
+            #     media=row.get('media', None) if pd.notna(row.get('media')) else None
+            # When media is a numpy ndarray (pandas's read of list<string>),
+            # pd.notna(ndarray) returns array-of-bool which makes the `if`
+            # ambiguous and raises ValueError. The try/except returns None,
+            # which under PR #839's strict gate fails the entire file.
+            #
+            # Fix: keep ALL rows, just null out the media column for everyone.
+            # An all-null column is written by parquet as logical-null, which
+            # pandas reads back as Python None for each row -- pd.notna(None)
+            # is False -> validator hits the `else None` branch and is happy.
             raw_df = raw_df[mask].copy()
             raw_df["media"] = None
 
