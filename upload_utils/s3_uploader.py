@@ -22,6 +22,41 @@ from typing import List, Dict
 from common.api_client import DataUniverseApiClient
 from common.data import DataSource
 
+YOUTUBE_SOURCE = getattr(DataSource, "YOUTUBE", None)
+YOUTUBE_SOURCE_VALUE = YOUTUBE_SOURCE.value if YOUTUBE_SOURCE is not None else -1
+
+
+EXPECTED_COLUMNS_REDDIT = [
+    'datetime', 'label', 'id', 'username', 'communityName', 'body', 'title',
+    'createdAt', 'dataType', 'parentId', 'url', 'media', 'is_nsfw', 'score',
+    'upvote_ratio', 'num_comments', 'scrapedAt'
+]
+
+EXPECTED_COLUMNS_X = [
+    'datetime', 'label', 'username', 'text', 'tweet_hashtags', 'timestamp', 'url',
+    'media', 'user_id', 'user_display_name', 'user_verified', 'tweet_id',
+    'is_reply', 'is_quote', 'conversation_id', 'in_reply_to_user_id', 'language',
+    'in_reply_to_username', 'quoted_tweet_id', 'like_count', 'retweet_count',
+    'reply_count', 'quote_count', 'view_count', 'bookmark_count',
+    'user_blue_verified', 'user_description', 'user_location', 'profile_image_url',
+    'cover_picture_url', 'user_followers_count', 'user_following_count', 'scraped_at'
+]
+
+EXPECTED_COLUMNS_YOUTUBE = [
+    'datetime', 'label', 'video_id', 'title', 'channel_name', 'upload_date',
+    'transcript', 'url', 'duration_seconds', 'thumbnails', 'view_count',
+    'like_count', 'scraped_at'
+]
+
+X_SCALAR_NUMERIC_COLUMNS = [
+    'like_count', 'retweet_count', 'reply_count', 'quote_count', 'view_count',
+    'bookmark_count', 'user_followers_count', 'user_following_count'
+]
+
+FAB_UNIQ_ROW_FLOOR = 1000
+MIN_TEXT_UNIQ_RATIO = 0.50
+MIN_USER_UNIQ_RATIO = 0.30
+
 
 def load_dynamic_lookup() -> Dict[str, List[Dict]]:
     """Load dynamic desirability lookup from dynamic_desirability/total.json"""
@@ -72,6 +107,18 @@ class S3PartitionedUploader:
 
         # Load processed state - tracks last processed info per job
         self.processed_state = self._load_processed_state()
+        self.prioritize_matching_jobs = (
+            os.getenv("S3_PRIORITIZE_MATCHING_JOBS", "true").lower()
+            in {"1", "true", "yes", "on"}
+        )
+        self.prioritize_db_estimates = (
+            os.getenv("S3_PRIORITIZE_DB_ESTIMATES", "false").lower()
+            in {"1", "true", "yes", "on"}
+        )
+        self.prioritize_recent_hours = float(os.getenv("S3_PRIORITIZE_RECENT_HOURS", "6"))
+        self.prioritize_db_estimate_limit = int(
+            os.getenv("S3_PRIORITIZE_DB_ESTIMATE_LIMIT", "160")
+        )
 
     @contextmanager
     def get_db_connection(self):
@@ -220,6 +267,11 @@ class S3PartitionedUploader:
                 f"LOWER(label) = '{normalized_label}'",
                 f"LOWER(label) = 'r/{normalized_label.removeprefix('r/')}'",
             ]
+        elif source == YOUTUBE_SOURCE_VALUE:
+            label_conditions = [
+                f"LOWER(label) = '{normalized_label}'",
+                f"LOWER(JSON_EXTRACT(content, '$.channel_name')) = '{normalized_label.removeprefix('#ytc_c_')}'",
+            ]
         else:
             # For X: check if label is in tweet_hashtags array (handles tweets with multiple hashtags)
             label_without_hash = normalized_label.lstrip('#')
@@ -275,6 +327,11 @@ class S3PartitionedUploader:
                 f"LOWER(JSON_EXTRACT(content, '$.body')) LIKE '%{normalized_keyword}%'",
                 f"LOWER(JSON_EXTRACT(content, '$.title')) LIKE '%{normalized_keyword}%'"
             ]
+        elif source == YOUTUBE_SOURCE_VALUE:
+            content_conditions = [
+                f"LOWER(JSON_EXTRACT(content, '$.title')) LIKE '%{normalized_keyword}%'",
+                f"LOWER(content) LIKE '%{normalized_keyword}%'",
+            ]
         else:
             # Search X text field specifically
             content_conditions = [
@@ -323,6 +380,11 @@ class S3PartitionedUploader:
                 f"LOWER(label) = '{normalized_label}'",
                 f"LOWER(label) = 'r/{normalized_label.removeprefix('r/')}'",
             ]
+        elif source == YOUTUBE_SOURCE_VALUE:
+            label_conditions = [
+                f"LOWER(label) = '{normalized_label}'",
+                f"LOWER(JSON_EXTRACT(content, '$.channel_name')) = '{normalized_label.removeprefix('#ytc_c_')}'",
+            ]
         else:
             # For X: check if label is in tweet_hashtags array (handles tweets with multiple hashtags)
             label_without_hash = normalized_label.lstrip('#')
@@ -346,6 +408,11 @@ class S3PartitionedUploader:
             content_conditions = [
                 f"LOWER(JSON_EXTRACT(content, '$.body')) LIKE '%{normalized_keyword}%'",
                 f"LOWER(JSON_EXTRACT(content, '$.title')) LIKE '%{normalized_keyword}%'"
+            ]
+        elif source == YOUTUBE_SOURCE_VALUE:
+            content_conditions = [
+                f"LOWER(JSON_EXTRACT(content, '$.title')) LIKE '%{normalized_keyword}%'",
+                f"LOWER(content) LIKE '%{normalized_keyword}%'",
             ]
         else:
             # Search X text field specifically
@@ -380,6 +447,175 @@ class S3PartitionedUploader:
         except Exception as e:
             bt.logging.error(f"Error querying label+keyword data for {source}/{label}/{keyword}: {e}")
             return pd.DataFrame()
+
+    def _estimate_job_matches(self, job_id: str, job_config: Dict) -> int:
+        """Cheaply estimate pending local rows for a job so uploads process useful jobs first."""
+        source = job_config["source"]
+        search_type = job_config["type"]
+        cursor = self._get_last_cursor(job_id)
+        cursor_condition, cursor_params = self._build_cursor_condition(cursor)
+
+        conditions = []
+        params = [source]
+
+        if search_type in {"label", "label_and_keyword"}:
+            label = job_config.get("label") if search_type == "label_and_keyword" else job_config.get("value")
+            normalized_label = (label or "").lower().strip()
+            if source == DataSource.REDDIT.value:
+                conditions.append("(LOWER(label) = ? OR LOWER(label) = ?)")
+                params.extend([normalized_label, f"r/{normalized_label.removeprefix('r/')}"])
+            elif source == YOUTUBE_SOURCE_VALUE:
+                conditions.append(
+                    "(LOWER(label) = ? OR LOWER(JSON_EXTRACT(content, '$.channel_name')) = ?)"
+                )
+                params.extend([normalized_label, normalized_label.removeprefix("#ytc_c_")])
+            else:
+                label_without_hash = normalized_label.lstrip("#")
+                label_with_hash = f"#{label_without_hash}"
+                conditions.append(
+                    "("
+                    "EXISTS (SELECT 1 FROM json_each(content, '$.tweet_hashtags') WHERE LOWER(value) = ?) "
+                    "OR EXISTS (SELECT 1 FROM json_each(content, '$.tweet_hashtags') WHERE LOWER(value) = ?) "
+                    "OR LOWER(label) = ? OR LOWER(label) = ?"
+                    ")"
+                )
+                params.extend([label_with_hash, label_without_hash, label_with_hash, label_without_hash])
+
+        if search_type in {"keyword", "label_and_keyword"}:
+            keyword = job_config.get("keyword") if search_type == "label_and_keyword" else job_config.get("value")
+            like = f"%{(keyword or '').lower().strip()}%"
+            if source == DataSource.REDDIT.value:
+                conditions.append(
+                    "(LOWER(JSON_EXTRACT(content, '$.body')) LIKE ? "
+                    "OR LOWER(JSON_EXTRACT(content, '$.title')) LIKE ?)"
+                )
+                params.extend([like, like])
+            elif source == YOUTUBE_SOURCE_VALUE:
+                conditions.append(
+                    "(LOWER(JSON_EXTRACT(content, '$.title')) LIKE ? OR LOWER(content) LIKE ?)"
+                )
+                params.extend([like, like])
+            else:
+                conditions.append("LOWER(JSON_EXTRACT(content, '$.text')) LIKE ?")
+                params.append(like)
+
+        if not conditions:
+            return 0
+
+        params.extend(cursor_params)
+        query = f"""
+            SELECT COUNT(*)
+            FROM DataEntity
+            WHERE source = ? AND {' AND '.join(conditions)}{cursor_condition}
+            LIMIT 1
+        """
+        try:
+            with self.get_db_connection() as conn:
+                return int(conn.execute(query, params).fetchone()[0] or 0)
+        except Exception as e:
+            bt.logging.debug(f"Could not estimate pending rows for job {job_id}: {e}")
+            return 0
+
+    def _prioritize_jobs(self, jobs: Dict[str, Dict]) -> List[tuple]:
+        job_items = list(jobs.items())
+        if not self.prioritize_matching_jobs:
+            return job_items
+
+        recent_labels = self._load_recent_label_counts()
+        candidates = []
+        for job_id, job_config in job_items:
+            job_state = self.processed_state.get(job_id, {})
+            historical_records = int(job_state.get("total_records_processed") or 0)
+            recent_count = self._recent_count_for_job(job_config, recent_labels)
+            weight = float(job_config.get("weight") or 1.0)
+            source_bonus = 1 if job_config.get("source") == DataSource.X.value else 0
+            candidates.append(
+                [0, recent_count, historical_records, weight, source_bonus, job_id, job_config]
+            )
+
+        if self.prioritize_db_estimates:
+            estimate_pool = sorted(
+                candidates,
+                key=lambda item: (
+                    item[1] > 0,
+                    item[1],
+                    item[2] > 0,
+                    item[2],
+                    item[3],
+                    item[4],
+                ),
+                reverse=True,
+            )[: self.prioritize_db_estimate_limit]
+            for item in estimate_pool:
+                item[0] = self._estimate_job_matches(item[5], item[6])
+
+        scored = [tuple(item) for item in candidates]
+        matched = sum(1 for pending, *_ in scored if pending > 0)
+        fresh = sum(1 for _, recent_count, *_ in scored if recent_count > 0)
+        yielded = sum(1 for _, _, historical_records, *_ in scored if historical_records > 0)
+        bt.logging.info(
+            "S3 job prioritizer ordering jobs by "
+            f"pending={matched}/{len(scored)} recent_label={fresh}/{len(scored)} "
+            f"historical_yield={yielded}/{len(scored)} "
+            f"db_estimates={min(self.prioritize_db_estimate_limit, len(scored)) if self.prioritize_db_estimates else 0}"
+        )
+        scored.sort(
+            key=lambda item: (
+                item[0] > 0,
+                item[0],
+                item[1] > 0,
+                item[1],
+                item[2] > 0,
+                item[2],
+                item[3],
+                item[4],
+            ),
+            reverse=True,
+        )
+        return [(job_id, job_config) for _, _, _, _, _, job_id, job_config in scored]
+
+    def _load_recent_label_counts(self) -> Dict[tuple, int]:
+        threshold = (
+            dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=self.prioritize_recent_hours)
+        ).strftime("%Y-%m-%d %H:%M:%S+00:00")
+        query = """
+            SELECT source, lower(label), COUNT(*)
+            FROM DataEntity
+            WHERE datetime >= ? AND label IS NOT NULL
+            GROUP BY source, lower(label)
+        """
+        try:
+            with self.get_db_connection() as conn:
+                rows = conn.execute(query, [threshold]).fetchall()
+        except Exception as e:
+            bt.logging.debug(f"Could not load recent label counts for S3 priority: {e}")
+            return {}
+        return {(int(source), label): int(count) for source, label, count in rows if label}
+
+    @staticmethod
+    def _recent_count_for_job(job_config: Dict, recent_labels: Dict[tuple, int]) -> int:
+        search_type = job_config.get("type")
+        if search_type not in {"label", "label_and_keyword"}:
+            return 0
+        source = job_config.get("source")
+        label = job_config.get("label") if search_type == "label_and_keyword" else job_config.get("value")
+        normalized = (label or "").lower().strip()
+        if not normalized:
+            return 0
+        if source == DataSource.REDDIT.value:
+            return max(
+                recent_labels.get((source, normalized), 0),
+                recent_labels.get((source, f"r/{normalized.removeprefix('r/')}"), 0),
+            )
+        if source == YOUTUBE_SOURCE_VALUE:
+            return recent_labels.get((source, normalized), 0)
+        label_without_hash = normalized.lstrip("#")
+        label_with_hash = f"#{label_without_hash}"
+        return max(
+            recent_labels.get((source, normalized), 0),
+            recent_labels.get((source, label_with_hash), 0),
+            recent_labels.get((source, label_without_hash), 0),
+        )
 
     @staticmethod
     def _build_cursor_condition(cursor: dict) -> tuple:
@@ -440,6 +676,22 @@ class S3PartitionedUploader:
                     'num_comments': df['decoded_content'].apply(lambda x: x.get('num_comments')),
                     'scrapedAt': df['decoded_content'].apply(lambda x: x.get('scrapedAt')),
                 })
+            elif source == YOUTUBE_SOURCE_VALUE:
+                result_df = pd.DataFrame({
+                    'datetime': df['datetime'],
+                    'label': df['label'],
+                    'video_id': df['decoded_content'].apply(lambda x: x.get('video_id')),
+                    'title': df['decoded_content'].apply(lambda x: x.get('title')),
+                    'channel_name': df['decoded_content'].apply(lambda x: x.get('channel_name')),
+                    'upload_date': df['decoded_content'].apply(lambda x: x.get('upload_date')),
+                    'transcript': df['decoded_content'].apply(lambda x: x.get('transcript', [])),
+                    'url': df['decoded_content'].apply(lambda x: x.get('url')),
+                    'duration_seconds': df['decoded_content'].apply(lambda x: x.get('duration_seconds')),
+                    'thumbnails': df['decoded_content'].apply(lambda x: x.get('thumbnails')),
+                    'view_count': df['decoded_content'].apply(lambda x: x.get('view_count')),
+                    'like_count': df['decoded_content'].apply(lambda x: x.get('like_count')),
+                    'scraped_at': df['decoded_content'].apply(lambda x: x.get('scraped_at')),
+                })
             else:
                 # X/Twitter data structure (uri removed — validator uses url column)
                 result_df = pd.DataFrame({
@@ -484,6 +736,202 @@ class S3PartitionedUploader:
             bt.logging.error(f"Error creating raw dataframe: {e}")
             return pd.DataFrame()
 
+    @staticmethod
+    def _non_empty_text_mask(series: pd.Series) -> pd.Series:
+        return series.fillna("").astype(str).str.strip().ne("")
+
+    @staticmethod
+    def _is_scalar_or_null(value) -> bool:
+        if value is None:
+            return True
+        if isinstance(value, (list, tuple, dict, set)):
+            return False
+        try:
+            if pd.isna(value):
+                return True
+        except Exception:
+            pass
+        return True
+
+    @staticmethod
+    def _is_null_or_empty_collection(value) -> bool:
+        if value is None:
+            return True
+        if isinstance(value, (list, tuple, set, dict)):
+            return len(value) == 0
+        try:
+            return bool(pd.isna(value))
+        except Exception:
+            return False
+
+    def _apply_scalar_mask(
+        self,
+        raw_df: pd.DataFrame,
+        mask: pd.Series,
+        columns: list[str],
+        source_name: str,
+        job_id: str,
+    ) -> pd.Series:
+        for column in columns:
+            if column not in raw_df.columns:
+                continue
+            scalar_mask = raw_df[column].map(self._is_scalar_or_null)
+            if not scalar_mask.all():
+                dropped = int((~scalar_mask).sum())
+                bt.logging.warning(
+                    f"S3 preflight dropping {dropped} {source_name} rows for job {job_id}: "
+                    f"non-scalar {column}"
+                )
+            mask &= scalar_mask
+        return mask
+
+    @staticmethod
+    def _to_iso_string(value):
+        if value is None:
+            return None
+        try:
+            if pd.isna(value):
+                return None
+        except Exception:
+            pass
+        timestamp = pd.to_datetime(value, errors="coerce", utc=True)
+        if pd.isna(timestamp):
+            return None
+        return timestamp.isoformat()
+
+    def _validate_raw_dataframe(
+        self, raw_df: pd.DataFrame, source: int, job_id: str
+    ) -> pd.DataFrame:
+        """Drop rows likely to fail current S3 scraper validation."""
+        if raw_df.empty:
+            return raw_df
+
+        if source == DataSource.REDDIT.value:
+            expected_columns = EXPECTED_COLUMNS_REDDIT
+        elif source == YOUTUBE_SOURCE_VALUE:
+            expected_columns = EXPECTED_COLUMNS_YOUTUBE
+        else:
+            expected_columns = EXPECTED_COLUMNS_X
+        raw_df = raw_df.reindex(columns=expected_columns)
+        original_rows = len(raw_df)
+
+        if source == DataSource.REDDIT.value:
+            reddit_scalar_columns = [
+                "datetime", "label", "id", "username", "communityName", "body",
+                "title", "createdAt", "dataType", "parentId", "url", "is_nsfw",
+                "score", "upvote_ratio", "num_comments", "scrapedAt",
+            ]
+            required = ["id", "username", "url", "createdAt", "dataType"]
+            mask = pd.Series(True, index=raw_df.index)
+            mask = self._apply_scalar_mask(
+                raw_df, mask, reddit_scalar_columns, "Reddit", job_id
+            )
+            for column in required:
+                mask &= self._non_empty_text_mask(raw_df[column])
+            mask &= (
+                self._non_empty_text_mask(raw_df["body"])
+                | self._non_empty_text_mask(raw_df["title"])
+            )
+            no_media_mask = raw_df["media"].map(self._is_null_or_empty_collection)
+            if not no_media_mask.all():
+                dropped = int((~no_media_mask).sum())
+                bt.logging.warning(
+                    f"S3 preflight dropping {dropped} Reddit media rows for job {job_id}: "
+                    "PR839 validator fails sampled rows that cannot become DataEntity"
+                )
+            mask &= no_media_mask
+            raw_df = raw_df[mask].copy()
+            raw_df["media"] = None
+
+            for column in ["score", "num_comments"]:
+                raw_df[column] = pd.to_numeric(raw_df[column], errors="coerce")
+            raw_df["upvote_ratio"] = pd.to_numeric(
+                raw_df["upvote_ratio"], errors="coerce"
+            )
+
+        elif source == YOUTUBE_SOURCE_VALUE:
+            required = ["video_id", "title", "channel_name", "url", "upload_date"]
+            mask = pd.Series(True, index=raw_df.index)
+            for column in required:
+                mask &= self._non_empty_text_mask(raw_df[column])
+            raw_df = raw_df[mask].copy()
+            for column in ["duration_seconds", "view_count", "like_count"]:
+                raw_df[column] = pd.to_numeric(raw_df[column], errors="coerce")
+
+        else:
+            x_scalar_columns = [
+                "datetime", "label", "username", "text", "timestamp", "url",
+                "user_id", "user_display_name", "user_verified", "tweet_id",
+                "is_reply", "is_quote", "conversation_id", "in_reply_to_user_id",
+                "language", "in_reply_to_username", "quoted_tweet_id",
+                "user_blue_verified", "user_description", "user_location",
+                "profile_image_url", "cover_picture_url", "scraped_at",
+            ]
+            required = ["username", "text", "url", "tweet_id", "timestamp"]
+            mask = pd.Series(True, index=raw_df.index)
+            mask = self._apply_scalar_mask(raw_df, mask, x_scalar_columns, "X", job_id)
+            for column in required:
+                mask &= self._non_empty_text_mask(raw_df[column])
+
+            for column in X_SCALAR_NUMERIC_COLUMNS:
+                scalar_mask = raw_df[column].map(self._is_scalar_or_null)
+                if not scalar_mask.all():
+                    dropped = int((~scalar_mask).sum())
+                    bt.logging.warning(
+                        f"S3 preflight dropping {dropped} X rows for job {job_id}: "
+                        f"non-scalar {column}"
+                    )
+                mask &= scalar_mask
+                raw_df[column] = pd.to_numeric(raw_df[column], errors="coerce")
+
+            # Validators require near-complete X engagement data.
+            mask &= raw_df["view_count"].notna()
+            raw_df = raw_df[mask].copy()
+
+        for column in ["datetime", "createdAt", "timestamp", "upload_date"]:
+            if column in raw_df.columns:
+                raw_df[column] = pd.to_datetime(raw_df[column], errors="coerce", utc=True)
+
+        # PR #837's validator rejects scrapedAt/scraped_at when stored as a
+        # parquet timestamp dtype. Keep these as ISO strings so parquet writes
+        # them as BYTE_ARRAY.
+        for column in ["scrapedAt", "scraped_at"]:
+            if column in raw_df.columns:
+                raw_df[column] = raw_df[column].map(self._to_iso_string).astype("string")
+
+        if "datetime" in raw_df.columns:
+            raw_df = raw_df[raw_df["datetime"].notna()]
+
+        if len(raw_df) > FAB_UNIQ_ROW_FLOOR:
+            if source == DataSource.REDDIT.value:
+                text_column = "body"
+                user_column = "username"
+            elif source == YOUTUBE_SOURCE_VALUE:
+                text_column = "title"
+                user_column = "channel_name"
+            else:
+                text_column = "text"
+                user_column = "username"
+            if text_column in raw_df.columns and user_column in raw_df.columns:
+                text_uniqueness = raw_df[text_column].fillna("").astype(str).nunique() / len(raw_df)
+                user_uniqueness = raw_df[user_column].fillna("").astype(str).nunique() / len(raw_df)
+                if text_uniqueness < MIN_TEXT_UNIQ_RATIO or user_uniqueness < MIN_USER_UNIQ_RATIO:
+                    bt.logging.warning(
+                        f"S3 preflight blocked possible fabricated file for job {job_id}: "
+                        f"text_uniqueness={text_uniqueness:.2%}, "
+                        f"user_uniqueness={user_uniqueness:.2%}, rows={len(raw_df)}"
+                    )
+                    return raw_df.iloc[0:0].copy()
+
+        dropped = original_rows - len(raw_df)
+        if dropped:
+            bt.logging.warning(
+                f"S3 preflight dropped {dropped}/{original_rows} malformed rows "
+                f"for job {job_id}"
+            )
+
+        return raw_df.reindex(columns=expected_columns)
+
     async def _upload_data_chunk(self, client: DataUniverseApiClient, df: pd.DataFrame, source: int, job_id: str) -> bool:
         """Upload chunk via per-file presigned URL from /get-file-upload-url."""
         if df.empty:
@@ -493,6 +941,10 @@ class S3PartitionedUploader:
             raw_df = self._create_raw_dataframe(df, source)
             if raw_df.empty:
                 bt.logging.warning(f"No data after raw processing for job {job_id}")
+                return True
+            raw_df = self._validate_raw_dataframe(raw_df, source, job_id)
+            if raw_df.empty:
+                bt.logging.warning(f"No uploadable rows after S3 preflight for job {job_id}")
                 return True
 
             # Create local parquet file
@@ -643,7 +1095,7 @@ class S3PartitionedUploader:
                 keypair=self.keypair,
                 verify_ssl="localhost" not in self.api_base_url,
             ) as client:
-                for job_id, job_config in jobs.items():
+                for job_id, job_config in self._prioritize_jobs(jobs):
                     bt.logging.info(f"Processing job: {job_id}")
 
                     job_success = await self._process_job(client, job_id, job_config)
