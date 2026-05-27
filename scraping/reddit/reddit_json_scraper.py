@@ -1,3 +1,4 @@
+import os
 import asyncio
 import aiohttp
 import traceback
@@ -17,6 +18,12 @@ from scraping.reddit.utils import (
 )
 from common.protocol import KeywordMode
 
+try:
+    from aiohttp_socks import ProxyConnector
+    _SOCKS_AVAILABLE = True
+except ImportError:
+    _SOCKS_AVAILABLE = False
+
 
 class RedditJsonScraper(Scraper):
     """
@@ -26,11 +33,19 @@ class RedditJsonScraper(Scraper):
 
     USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko)"
     BASE_URL = "https://www.reddit.com"
+    TOR_PROXY = "socks5://127.0.0.1:9050"
 
     # Rate limiting settings
     REQUEST_TIMEOUT = 10  # seconds
     MAX_RETRIES = 3
     RETRY_DELAY = 2  # seconds
+
+    def _make_session(self, **kwargs) -> aiohttp.ClientSession:
+        headers = {"User-Agent": self.USER_AGENT}
+        if _SOCKS_AVAILABLE and os.getenv("USE_TOR_PROXY", "").lower() == "true":
+            connector = ProxyConnector.from_url(self.TOR_PROXY)
+            return aiohttp.ClientSession(headers=headers, connector=connector, **kwargs)
+        return aiohttp.ClientSession(headers=headers, **kwargs)
 
     async def validate(self, entities: List[DataEntity]) -> List[ValidationResult]:
         """
@@ -41,7 +56,7 @@ class RedditJsonScraper(Scraper):
 
         results: List[ValidationResult] = []
 
-        async with aiohttp.ClientSession(headers={"User-Agent": self.USER_AGENT}) as session:
+        async with self._make_session() as session:
             for entity in entities:
                 # 1) Basic URI sanity check
                 if not is_valid_reddit_url(entity.uri):
@@ -127,7 +142,7 @@ class RedditJsonScraper(Scraper):
 
         contents = []
         try:
-            async with aiohttp.ClientSession(headers={"User-Agent": self.USER_AGENT}) as session:
+            async with self._make_session() as session:
                 # Fetch posts from the subreddit
                 # IMPORTANT: raw_json=1 returns unescaped text (e.g., ">" instead of "&gt;")
                 # This matches PRAW output format for consistent validation with miners
@@ -139,15 +154,35 @@ class RedditJsonScraper(Scraper):
                     if content:
                         contents.append(content)
 
+                if os.getenv("REDDIT_SCHEDULED_INCLUDE_COMMENTS", "true").lower() == "true":
+                    comments_url = f"{self.BASE_URL}/r/{subreddit_name}/comments.json?limit={limit}&raw_json=1"
+                    comments = await self._fetch_posts(session, comments_url)
+                    for comment_data in comments:
+                        if comment_data.get("kind") != "t1":
+                            continue
+                        content = self._parse_comment(comment_data)
+                        if content:
+                            contents.append(content)
+
         except Exception as e:
             bt.logging.error(
                 f"Failed to scrape reddit using subreddit {subreddit_name}: {traceback.format_exc()}."
             )
             return []
 
-        # Filter out NSFW content with media
+        min_created_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(
+            hours=int(os.getenv("REDDIT_SCHEDULED_MAX_AGE_HOURS", "24"))
+        )
+        max_created_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=10)
+
+        # Filter out stale/future content and NSFW content with media
         filtered_contents = []
         for content in contents:
+            if content.created_at < min_created_at or content.created_at > max_created_at:
+                bt.logging.trace(
+                    f"Skipping out-of-range Reddit content: {content.url} at {content.created_at}"
+                )
+                continue
             if content.is_nsfw and content.media:
                 bt.logging.trace(f"Skipping NSFW content with media: {content.url}")
                 continue
@@ -155,7 +190,7 @@ class RedditJsonScraper(Scraper):
 
         bt.logging.success(
             f"Completed scrape for subreddit {subreddit_name}. Scraped {len(filtered_contents)} items "
-            f"(filtered out {len(contents) - len(filtered_contents)} NSFW+media posts)."
+            f"(filtered out {len(contents) - len(filtered_contents)} stale/future/NSFW+media posts)."
         )
 
         # Convert to DataEntity objects
@@ -205,7 +240,7 @@ class RedditJsonScraper(Scraper):
         limit = min(limit, 100)  # Reddit API max is 100
 
         try:
-            async with aiohttp.ClientSession(headers={"User-Agent": self.USER_AGENT}) as session:
+            async with self._make_session() as session:
 
                 # Case 1: Search by usernames
                 if usernames:
@@ -245,7 +280,11 @@ class RedditJsonScraper(Scraper):
                         else:  # keyword_mode == "any"
                             search_query = ' OR '.join(f'"{keyword}"' for keyword in keywords)
 
-                        url = f"{self.BASE_URL}/r/{subreddit_name}/search.json?q={search_query}&restrict_sr=1&limit={limit}&sort=new&raw_json=1"
+                        if subreddit_name == "all":
+                            # Global keyword search across all of Reddit.
+                            url = f"{self.BASE_URL}/r/all/search.json?q={search_query}&sort=top&t=week&limit=100&raw_json=1"
+                        else:
+                            url = f"{self.BASE_URL}/r/{subreddit_name}/search.json?q={search_query}&restrict_sr=1&limit={limit}&sort=new&raw_json=1"
                     else:
                         # No keywords, just get recent posts
                         url = f"{self.BASE_URL}/r/{subreddit_name}/new.json?limit={limit}&raw_json=1"
@@ -302,7 +341,10 @@ class RedditJsonScraper(Scraper):
                 async with session.get(url, timeout=self.REQUEST_TIMEOUT) as response:
                     if response.status == 429:
                         # Rate limited, wait and retry
-                        retry_after = int(response.headers.get("Retry-After", self.RETRY_DELAY))
+                        retry_after = max(
+                            self.RETRY_DELAY,
+                            int(response.headers.get("Retry-After", self.RETRY_DELAY) or self.RETRY_DELAY),
+                        )
                         bt.logging.warning(f"Rate limited, waiting {retry_after}s before retry...")
                         await asyncio.sleep(retry_after)
                         continue

@@ -19,6 +19,7 @@ import asyncio
 from collections import defaultdict
 import contextlib
 import copy
+import os
 import sys
 import threading
 import time
@@ -26,6 +27,7 @@ import traceback
 import typing
 import bittensor as bt
 import datetime as dt
+import httpx
 from common import constants, utils
 from common.data import CompressedMinerIndex, TimeBucket
 from common.protocol import (
@@ -56,7 +58,7 @@ from common.protocol import OnDemandRequest
 from common.date_range import DateRange
 from scraping.scraper import ScrapeConfig, ScraperId
 
-from scraping.x.apidojo_scraper import ApiDojoTwitterScraper
+from scraping.x.x_api_scraper import XApiScraper
 from scraping.reddit.reddit_custom_scraper import RedditCustomScraper
 from scraping.reddit.reddit_json_scraper import RedditJsonScraper
 import json
@@ -253,8 +255,11 @@ class Miner:
 
     def upload_s3_partitioned(self):
         """Upload DD data to S3 via per-file presigned URLs."""
-        # Wait 30 minutes before starting first upload
-        time_sleep_val = dt.timedelta(minutes=30).total_seconds()
+        initial_delay_minutes = int(os.getenv("S3_UPLOAD_INITIAL_DELAY_MINUTES", "5"))
+        upload_interval_minutes = int(os.getenv("S3_UPLOAD_INTERVAL_MINUTES", "30"))
+
+        # Upload soon after startup so validators can see fresh recovery data.
+        time_sleep_val = dt.timedelta(minutes=initial_delay_minutes).total_seconds()
         time.sleep(time_sleep_val)
 
         # Create event loop for async API calls
@@ -275,8 +280,7 @@ class Miner:
             except Exception:
                 bt.logging.error(traceback.format_exc())
 
-            # Upload every 2 hours
-            time_sleep_val = dt.timedelta(hours=2).total_seconds()
+            time_sleep_val = dt.timedelta(minutes=upload_interval_minutes).total_seconds()
             time.sleep(time_sleep_val)
 
         loop.close()
@@ -463,6 +467,11 @@ class Miner:
 
                 if rd_job.subreddit:
                     keywords = [rd_job.subreddit]
+                elif rd_job.keywords:
+                    # No subreddit — use "all" sentinel so the scraper
+                    # runs a global r/all search instead of treating the
+                    # first keyword as a subreddit name.
+                    keywords = ["all"]
 
                 if rd_job.keywords:
                     keywords.extend(rd_job.keywords)
@@ -499,7 +508,7 @@ class Miner:
             # Don't submit empty results — no data found for this job.
             if not data:
                 bt.logging.info(
-                    f"Job {job_request.id}: scraper returned no data, skipping submission"
+                    f"OD_RESULT empty job_id={job_request.id} platform={job_request.job.platform} reason=no_data"
                 )
                 return
 
@@ -507,19 +516,35 @@ class Miner:
             bt.logging.debug(f"\nprocessed data (DataContent form): {miner_upload}")
 
             bt.logging.info(
-                f"Submitting and uploading data for job with id: {job_request.id}"
+                f"OD_RESULT submitting job_id={job_request.id} platform={job_request.job.platform} rows={len(data)}"
             )
             try:
                 async with self._on_demand_client() as client:
                     await client.miner_submit_and_upload(
                         job_id=job_request.id, data=miner_upload
                     )
-            except:
-                bt.logging.exception(
-                    f"Failed to submit and upload data for job with {job_request.id}"
+                bt.logging.success(
+                    f"OD_RESULT success job_id={job_request.id} platform={job_request.job.platform} rows={len(data)}"
                 )
-        except:
-            bt.logging.exception("Failed to process scrape on demand job")
+            except httpx.HTTPStatusError as e:
+                if e.response is not None and e.response.status_code == 409:
+                    bt.logging.info(
+                        f"OD_RESULT duplicate_409 job_id={job_request.id} platform={job_request.job.platform} rows={len(data)}"
+                    )
+                    return
+                bt.logging.exception(
+                    f"OD_RESULT error job_id={job_request.id} platform={job_request.job.platform}"
+                )
+            except asyncio.TimeoutError:
+                bt.logging.warning(
+                    f"OD_RESULT timeout job_id={job_request.id} platform={job_request.job.platform}"
+                )
+            except Exception:
+                bt.logging.exception(
+                    f"OD_RESULT error job_id={job_request.id} platform={job_request.job.platform}"
+                )
+        except Exception:
+            bt.logging.exception("OD_RESULT error reason=process_failed")
 
     def run_in_background_thread(self):
         """
@@ -720,8 +745,8 @@ class Miner:
 
             # For X source, use the standard scraper with on_demand_scrape
             if synapse.source == DataSource.X:
-                # Initialize the standard scraper (now includes low-engagement posts)
-                scraper = ApiDojoTwitterScraper()
+                bt.logging.info("Using XApiScraper for on-demand X request")
+                scraper = XApiScraper()
                 data_entities = await scraper.on_demand_scrape(
                     usernames=synapse.usernames,
                     keywords=synapse.keywords,

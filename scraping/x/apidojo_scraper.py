@@ -7,7 +7,7 @@ from common.data import DataEntity, DataLabel, DataSource
 from common.protocol import KeywordMode
 from common.date_range import DateRange
 from scraping.scraper import ScrapeConfig, Scraper, ValidationResult
-from scraping.apify import ActorRunner, RunConfig
+from scraping.apify import ActorRunner, RunConfig, ApifyBudgetExceeded
 from scraping.x.model import XContent
 from scraping.x import utils
 import datetime as dt
@@ -20,7 +20,14 @@ class ApiDojoTwitterScraper(Scraper):
 
     ACTOR_ID = "61RPP7dywgiy0JPD0"
 
+    # Bulk label scrapes (label-based crawl) use the shorter timeout to keep
+    # per-cycle latency in check. On-demand validator queries get the longer
+    # timeout so Apify has time to paginate Twitter search results and return
+    # closer to the requested ``limit``. Empirically, 120s left most OD
+    # responses at <=10 rows even when validators asked for limit=100 because
+    # the actor abandoned pagination early.
     SCRAPE_TIMEOUT_SECS = 120
+    ON_DEMAND_TIMEOUT_SECS = 300
 
     BASE_RUN_INPUT = {"maxRequestRetries": 5}
 
@@ -276,7 +283,7 @@ class ApiDojoTwitterScraper(Scraper):
                 actor_id=ApiDojoTwitterScraper.ACTOR_ID,
                 debug_info=f"On-demand scrape URL {url}",
                 max_data_entities=limit,
-                timeout_secs=ApiDojoTwitterScraper.SCRAPE_TIMEOUT_SECS,
+                timeout_secs=ApiDojoTwitterScraper.ON_DEMAND_TIMEOUT_SECS,
             )
 
             bt.logging.success(f"Performing on-demand Twitter scrape for URL: {url}")
@@ -341,18 +348,22 @@ class ApiDojoTwitterScraper(Scraper):
         
         query = " ".join(query_parts)
         
-        # Construct the input to the runner
+        # Construct the input to the runner. ``sort=Latest`` tells the actor
+        # to walk the chronological search timeline, which paginates more
+        # reliably than the default ``Top`` view (the actor often gives up
+        # after a single page of Top results).
         run_input = {
             **ApiDojoTwitterScraper.BASE_RUN_INPUT,
             "searchTerms": [query],
             "maxTweets": limit,
+            "sort": "Latest",
         }
 
         run_config = RunConfig(
             actor_id=ApiDojoTwitterScraper.ACTOR_ID,
             debug_info=f"On-demand scrape {query}",
             max_data_entities=limit,
-            timeout_secs=ApiDojoTwitterScraper.SCRAPE_TIMEOUT_SECS,
+            timeout_secs=ApiDojoTwitterScraper.ON_DEMAND_TIMEOUT_SECS,
         )
 
         bt.logging.success(f"Performing on-demand Twitter scrape for: {query}")
@@ -360,6 +371,9 @@ class ApiDojoTwitterScraper(Scraper):
         # Run the Actor and retrieve the scraped data
         try:
             dataset: List[dict] = await self.runner.run(run_config, run_input)
+        except ApifyBudgetExceeded as e:
+            bt.logging.warning(f"Skipped on-demand Twitter scrape because paid actors are disabled: {e}")
+            return []
         except Exception as e:
             bt.logging.exception(f"Failed to scrape tweets using query {query}: {str(e)}")
             return []
