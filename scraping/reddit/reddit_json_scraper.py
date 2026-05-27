@@ -3,6 +3,7 @@ import aiohttp
 import traceback
 import datetime as dt
 import bittensor as bt
+import os
 from typing import List, Optional
 from common.data import DataEntity, DataLabel, DataSource
 from common.date_range import DateRange
@@ -16,12 +17,16 @@ from scraping.reddit.utils import (
     extract_media_urls,
 )
 from common.protocol import KeywordMode
+from aiohttp_socks import ProxyConnector
 
 
 class RedditJsonScraper(Scraper):
     """
     Scrapes Reddit data using Reddit's public JSON API (no authentication required).
     This scraper accesses publicly available data through Reddit's .json endpoints.
+    
+    Supports Tor proxy for enhanced privacy. Set TOR_ENABLED=true and TOR_PROXY_URL
+    in your .env file to enable Tor routing.
     """
 
     USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko)"
@@ -31,6 +36,24 @@ class RedditJsonScraper(Scraper):
     REQUEST_TIMEOUT = 10  # seconds
     MAX_RETRIES = 3
     RETRY_DELAY = 2  # seconds
+    
+    # Tor proxy settings (loaded from environment)
+    TOR_ENABLED = os.getenv("TOR_ENABLED", "false").lower() == "true"
+    TOR_PROXY_URL = os.getenv("TOR_PROXY_URL", "socks5://127.0.0.1:9050")
+
+    def _get_session(self):
+        """Create an aiohttp session, optionally routed through Tor."""
+        headers = {"User-Agent": self.USER_AGENT}
+        
+        if self.TOR_ENABLED:
+            bt.logging.info(f"Using Tor proxy: {self.TOR_PROXY_URL}")
+            try:
+                connector = ProxyConnector.from_url(self.TOR_PROXY_URL)
+                return aiohttp.ClientSession(headers=headers, connector=connector)
+            except Exception as e:
+                bt.logging.warning(f"Failed to create Tor connector: {e}. Falling back to direct connection.")
+        
+        return aiohttp.ClientSession(headers=headers)
 
     async def validate(self, entities: List[DataEntity]) -> List[ValidationResult]:
         """
@@ -41,7 +64,7 @@ class RedditJsonScraper(Scraper):
 
         results: List[ValidationResult] = []
 
-        async with aiohttp.ClientSession(headers={"User-Agent": self.USER_AGENT}) as session:
+        async with self._get_session() as session:
             for entity in entities:
                 # 1) Basic URI sanity check
                 if not is_valid_reddit_url(entity.uri):
@@ -127,7 +150,7 @@ class RedditJsonScraper(Scraper):
 
         contents = []
         try:
-            async with aiohttp.ClientSession(headers={"User-Agent": self.USER_AGENT}) as session:
+            async with self._get_session() as session:
                 # Fetch posts from the subreddit
                 # IMPORTANT: raw_json=1 returns unescaped text (e.g., ">" instead of "&gt;")
                 # This matches PRAW output format for consistent validation with miners

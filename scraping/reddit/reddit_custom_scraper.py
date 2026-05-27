@@ -34,9 +34,14 @@ load_dotenv()
 class RedditCustomScraper(Scraper):
     """
     Scrapes Reddit data using a personal reddit account.
+    Supports Tor proxy for enhanced privacy.
     """
 
     USER_AGENT = f"User-Agent: python: {os.getenv('REDDIT_USERNAME')}"
+    
+    # Tor proxy settings (loaded from environment)
+    TOR_ENABLED = os.getenv("TOR_ENABLED", "false").lower() == "true"
+    TOR_PROXY_URL = os.getenv("TOR_PROXY_URL", "socks5://127.0.0.1:9050")
 
     async def validate(self, entities: List[DataEntity]) -> List[ValidationResult]:
         """
@@ -76,13 +81,21 @@ class RedditCustomScraper(Scraper):
 
             # 3) Fetch live data from Reddit
             try:
-                async with asyncpraw.Reddit(
-                        client_id=os.getenv("REDDIT_CLIENT_ID"),
-                        client_secret=os.getenv("REDDIT_CLIENT_SECRET"),
-                        username=os.getenv("REDDIT_USERNAME"),
-                        password=os.getenv("REDDIT_PASSWORD"),
-                        user_agent=self.USER_AGENT,
-                ) as reddit:
+                # Configure Reddit instance with optional Tor proxy
+                reddit_config = {
+                    "client_id": os.getenv("REDDIT_CLIENT_ID"),
+                    "client_secret": os.getenv("REDDIT_CLIENT_SECRET"),
+                    "username": os.getenv("REDDIT_USERNAME"),
+                    "password": os.getenv("REDDIT_PASSWORD"),
+                    "user_agent": self.USER_AGENT,
+                }
+                
+                # Add Tor proxy if enabled
+                if self.TOR_ENABLED:
+                    bt.logging.info(f"Using Tor proxy for Reddit: {self.TOR_PROXY_URL}")
+                    reddit_config["proxy_url"] = self.TOR_PROXY_URL
+                
+                async with asyncpraw.Reddit(**reddit_config) as reddit:
 
                     # ---- A) POST branch ----
                     if ent_content.data_type == RedditDataType.POST:
@@ -147,6 +160,23 @@ class RedditCustomScraper(Scraper):
 
         return results
 
+    def _get_reddit_instance(self):
+        """Create a Reddit instance with optional Tor proxy."""
+        reddit_config = {
+            "client_id": os.getenv("REDDIT_CLIENT_ID"),
+            "client_secret": os.getenv("REDDIT_CLIENT_SECRET"),
+            "username": os.getenv("REDDIT_USERNAME"),
+            "password": os.getenv("REDDIT_PASSWORD"),
+            "user_agent": self.USER_AGENT,
+        }
+        
+        # Add Tor proxy if enabled
+        if self.TOR_ENABLED:
+            bt.logging.info(f"Using Tor proxy for Reddit scraping: {self.TOR_PROXY_URL}")
+            reddit_config["proxy_url"] = self.TOR_PROXY_URL
+        
+        return asyncpraw.Reddit(**reddit_config)
+
     async def scrape(self, scrape_config: ScrapeConfig) -> List[DataEntity]:
         """Scrapes a batch of reddit posts/comments according to the scrape config."""
         bt.logging.trace(
@@ -177,13 +207,7 @@ class RedditCustomScraper(Scraper):
         # In either case we parse the response into a list of RedditContents.
         contents = None
         try:
-            async with asyncpraw.Reddit(
-                    client_id=os.getenv("REDDIT_CLIENT_ID"),
-                    client_secret=os.getenv("REDDIT_CLIENT_SECRET"),
-                    username=os.getenv("REDDIT_USERNAME"),
-                    password=os.getenv("REDDIT_PASSWORD"),
-                    user_agent=RedditCustomScraper.USER_AGENT,
-            ) as reddit:
+            async with self._get_reddit_instance() as reddit:
                 subreddit = await reddit.subreddit(subreddit_name)
 
                 if fetch_submissions:

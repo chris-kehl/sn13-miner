@@ -28,12 +28,47 @@ export $(cat .env | xargs)
 
 ## 🚀 Getting Started
 
+### Reddit-Only Mode (No Apify Required)
+
+This repository can run in **Reddit-only mode** which does not require an Apify API token. The miner will scrape data from Reddit using the public JSON API (no authentication required) or with authenticated PRAW (higher rate limits).
+
 ### Prerequisites
 
 1. **Python 3.10+** is required
-2. **Apify API Token** for Twitter/X and Reddit scraping (recommended)
-3. **Bittensor Wallet** with registered hotkey on subnet 13
-4. **PM2** for process management (recommended)
+2. **Bittensor Wallet** with registered hotkey on subnet 13
+3. **PM2** for process management (recommended)
+4. **Apify API Token** - ONLY required if you want to scrape X/Twitter data (optional)
+
+### Tor Setup for Reddit (Optional but Recommended)
+
+To enhance privacy and avoid rate limiting when scraping Reddit, you can route traffic through Tor:
+
+1. **Install Tor**:
+   ```bash
+   # Ubuntu/Debian
+   sudo apt-get update
+   sudo apt-get install tor
+
+   # macOS
+   brew install tor
+
+   # Start Tor
+   sudo systemctl start tor  # Linux
+   brew services start tor   # macOS
+   ```
+
+2. **Configure Tor in `.env`**:
+   ```bash
+   TOR_PROXY_URL=socks5://127.0.0.1:9050
+   TOR_ENABLED=true
+   ```
+
+3. **Verify Tor is working**:
+   ```bash
+   curl --socks5 127.0.0.1:9050 https://check.torproject.org
+   ```
+
+**Note**: When using Tor for Reddit login, you may receive a verification email or CAPTCHA challenge on first login. This is normal security behavior from Reddit.
 
 ### Installation
 
@@ -65,7 +100,16 @@ export $(cat .env | xargs)
 
 **Required environment variables:**
 - `MINER_HOTKEY` - Your miner hotkey (SS58 address)
-- `APIFY_API_TOKEN` - Your Apify API token for scraping
+
+**Optional environment variables (for Reddit-only mode):**
+- `REDDIT_CLIENT_ID` - Reddit app client ID (for authenticated scraping)
+- `REDDIT_CLIENT_SECRET` - Reddit app client secret
+- `REDDIT_USERNAME` - Your Reddit username
+- `REDDIT_PASSWORD` - Your Reddit password
+- `TOR_PROXY_URL` - Tor SOCKS5 proxy URL (e.g., `socks5://127.0.0.1:9050`)
+- `TOR_ENABLED` - Set to `true` to route Reddit traffic through Tor
+
+**Note**: Apify API Token is NOT required for Reddit-only mode. Only set this if you want to use X/Twitter scraping.
 
 ### Running the Miner
 
