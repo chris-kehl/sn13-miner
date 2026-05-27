@@ -13,6 +13,140 @@
 ---
 </div>
 
+## 🔐 Security Notice
+
+**IMPORTANT**: This repository requires sensitive configuration via environment variables.
+
+Quick start:
+```bash
+cp .env.example .env
+# Edit .env with your credentials
+export $(cat .env | xargs)
+```
+
+---
+
+## 🚀 Getting Started
+
+### Prerequisites
+
+1. **Python 3.10+** is required
+2. **Apify API Token** for Twitter/X and Reddit scraping (recommended)
+3. **Bittensor Wallet** with registered hotkey on subnet 13
+4. **PM2** for process management (recommended)
+
+### Installation
+
+```bash
+# Clone the repository
+git clone https://github.com/macrocosm-os/data-universe.git
+cd data-universe
+
+# Create virtual environment (recommended)
+python -m venv venv
+source venv/bin/activate  # On Windows: venv\Scripts\activate
+
+# Install dependencies
+python -m pip install -e .
+```
+
+### Configuration
+
+```bash
+# Copy environment template
+cp .env.example .env
+
+# Edit with your credentials (required)
+nano .env
+
+# Export environment variables
+export $(cat .env | xargs)
+```
+
+**Required environment variables:**
+- `MINER_HOTKEY` - Your miner hotkey (SS58 address)
+- `APIFY_API_TOKEN` - Your Apify API token for scraping
+
+### Running the Miner
+
+#### Option 1: Online Mode (Recommended for registered miners)
+
+```bash
+# Run with PM2 (recommended - auto-restart on crashes)
+pm2 start python -- ./neurons/miner.py --wallet.name your-wallet --wallet.hotkey your-hotkey --netuid 13
+
+# Or run directly with Python
+python ./neurons/miner.py --wallet.name your-wallet --wallet.hotkey your-hotkey --netuid 13
+```
+
+#### Option 2: Offline Mode (For initial data scraping)
+
+```bash
+# Run without connecting to the network
+pm2 start python -- ./neurons/miner.py --offline
+
+# Or run directly
+python ./neurons/miner.py --offline
+```
+
+### Running the Validation & Monitoring Scripts
+
+#### S3 Validation Test
+
+Check your miner's performance against validation criteria:
+
+```bash
+# Run S3 validation test
+./scripts/run_s3_validation.sh
+
+# Or with custom parameters
+python3 scripts/s3_validation_test.py --hotkey YOUR_HOTKEY --loop --interval 300
+```
+
+#### Continuous Monitoring & Auto-Improvement
+
+```bash
+# Run monitor (manually)
+python scripts/monitor_and_improve.py
+
+# Or set up cron job for automatic monitoring every 30 minutes
+crontab -e
+# Add: */30 * * * * cd /path/to/data-universe && python scripts/monitor_and_improve.py
+```
+
+### PM2 Commands (Process Management)
+
+```bash
+# View miner status
+pm2 status
+
+# View miner logs
+pm2 logs sn13-miner
+
+# Restart miner
+pm2 restart sn13-miner
+
+# Stop miner
+pm2 stop sn13-miner
+
+# Delete miner from PM2
+pm2 delete sn13-miner
+```
+
+### Custom Configuration
+
+You can customize the scraping behavior by editing `scraping/config/scraping_config.json` or creating your own config and passing it via:
+
+```bash
+python ./neurons/miner.py --wallet.name your-wallet --wallet.hotkey your-hotkey --neuron.scraping_config_file /path/to/custom_config.json
+```
+
+### Viewing Miner Help
+
+```bash
+python ./neurons/miner.py -h
+```
+
 ---
 
 # MUST READ: Miner Data Compliance Policy

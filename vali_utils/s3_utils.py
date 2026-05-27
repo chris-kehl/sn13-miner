@@ -400,7 +400,7 @@ class DuckDBSampledValidator:
                         f"({len(recent_files)} recent + {len(scraper_files) - len(recent_files)} older)..."
                     )
                     scraper_result = await self._perform_scraper_validation(
-                        miner_hotkey, scraper_files, expected_jobs, presigned_urls, num_entities=15
+                        miner_hotkey, scraper_files, expected_jobs, presigned_urls, num_entities=20
                     )
                 else:
                     bt.logging.info(
@@ -701,7 +701,7 @@ class DuckDBSampledValidator:
 
                 # --- Schema check (footer-only read) ---
                 schema_result = conn.execute(
-                    f"SELECT name FROM parquet_schema('{presigned_url}')"
+                    f"SELECT name, type FROM parquet_schema('{presigned_url}')"
                 ).fetchall()
                 excluded_names = {'schema', 'list', 'element', 'model_config'}
                 all_column_names = [row[0].lower() for row in schema_result if row[0].lower() not in excluded_names]
@@ -744,6 +744,19 @@ class DuckDBSampledValidator:
                     schema_failures += 1
                     break
 
+                # scraped_at / scrapedAt must be stored as a string (BYTE_ARRAY),
+                # not a parquet timestamp dtype.
+                target_col = 'scraped_at' if platform in ['x', 'twitter'] else 'scrapedat'
+                bad_dtype = any(
+                    name.lower() == target_col and str(ptype).upper() != 'BYTE_ARRAY'
+                    for name, ptype in schema_result
+                )
+                if bad_dtype:
+                    bt.logging.warning(
+                        f"scraped_at must be string: {file_key}"
+                    )
+                    continue
+
                 # --- Per-job dedup: read ALL urls via DuckDB (columnar read, ~500KB per file) ---
                 if job_id not in dedup_hashes_by_job:
                     dedup_hashes_by_job[job_id] = set()
@@ -781,7 +794,7 @@ class DuckDBSampledValidator:
                     url_missing = rg_df['url'].isna() | (rg_df['url'].astype(str).str.strip() == '')
                     missing_urls = int(url_missing.sum())
                     if missing_urls > 0:
-                        bt.logging.warning(f"File has {missing_urls} rows with missing URL: {file_key}")
+                        bt.logging.warning(f"File has {missing_urls} rows with missing URL")
                         return {
                             "success": False,
                             "duplicate_rate_within_job": 100.0,
@@ -804,7 +817,7 @@ class DuckDBSampledValidator:
                         empty_user = rg_df['username'].fillna('').astype(str).str.strip() == ''
                         empty_user_pct = empty_user.sum() / len(rg_df) * 100
                         if empty_user_pct > 50:
-                            bt.logging.warning(f"Empty username: {empty_user_pct:.0f}% rows have no username: {file_key}")
+                            bt.logging.warning(f"Empty username: {empty_user_pct:.0f}% rows have no username")
                             return {
                                 "success": False,
                                 "duplicate_rate_within_job": 100.0,
@@ -1147,8 +1160,33 @@ class DuckDBSampledValidator:
         presigned_urls: Dict[str, str],
         num_entities: int = 10
     ) -> Dict[str, Any]:
-        """Validate random entities using real scrapers."""
+        """Validate random entities using real scrapers.
+
+        Invariant: a row sampled from a parquet file must either become a
+        DataEntity and be checked by the scraper, or count as a failed
+        scraper validation. Rows must never disappear silently.
+
+        Previously, `_create_data_entity` returning None (e.g., fab files
+        with `bookmark_count = array([N, 0])` crashing Pydantic field
+        validation) silently dropped the row. Fab files contributed 0
+        entities, the bait files filled `all_entities`, and the miner
+        passed at 100% scraper success. Now the first None returns
+        immediate scraper failure → MIN_SCRAPER_SUCCESS gate kills the
+        miner. Honest miners produce scalar columns and never trip this.
+        """
         all_entities = []
+
+        # Size-weighted random shuffle: bigger files are MORE LIKELY to be
+        # examined first, but not deterministically. A miner cannot position
+        # one specific bait file at the top by ordering or naming because each
+        # file's effective rank is `size * random()` — big files almost always
+        # win, but the exact ordering changes per validation cycle. Same math
+        # idea as `choose_data_entity_bucket_to_query` in P2P validation.
+        sampled_files = sorted(
+            sampled_files,
+            key=lambda f: f.get('size', 1) * random.random(),
+            reverse=True,
+        )
 
         for file_info in sampled_files:
             if len(all_entities) >= num_entities * 2:
@@ -1214,8 +1252,30 @@ class DuckDBSampledValidator:
 
                 for _, row in df.iterrows():
                     entity = self._create_data_entity(row, platform)
-                    if entity:
-                        all_entities.append((entity, platform, job_id))
+                    if entity is None:
+                        # The invariant: a sampled row must never disappear
+                        # silently. None means entity construction failed
+                        # (e.g., fab files with array-typed numeric columns
+                        # crash Pydantic's int() coercion, swallowed by the
+                        # bare except in _create_twitter_entity). Treat as
+                        # immediate scraper failure — honest miners produce
+                        # scalar columns and never hit this path.
+                        bt.logging.warning(
+                            f"{miner_hotkey}: _create_data_entity returned None "
+                            f"for sampled {platform} row "
+                            f"(likely malformed/fab data). Failing scraper "
+                            f"validation immediately."
+                        )
+                        return {
+                            'entities_validated': 1,
+                            'entities_passed': 0,
+                            'success_rate': 0.0,
+                            'sample_results': [
+                                f"❌ {platform} ({job_id[:16]}): "
+                                f"Failed to create DataEntity for sampled row"
+                            ],
+                        }
+                    all_entities.append((entity, platform, job_id))
 
                 del df
             except:
@@ -1347,12 +1407,12 @@ class DuckDBSampledValidator:
                 media=media_value,
                 user_id=str(row.get('user_id', '')),
                 user_display_name=str(row.get('user_display_name', '')) if pd.notna(row.get('user_display_name', None)) else None,
-                user_verified=bool(row.get('user_verified', False)),
+                user_verified=bool(row.get('user_verified', False)) if pd.notna(row.get('user_verified', None)) else None,
                 tweet_id=str(row.get('tweet_id', '')),
                 is_reply=bool(row.get('is_reply', False)),
                 is_quote=bool(row.get('is_quote', False)),
                 conversation_id=str(row.get('conversation_id', '')),
-                in_reply_to_user_id=str(row.get('in_reply_to_user_id', '')),
+                in_reply_to_user_id=str(row.get('in_reply_to_user_id', '')) if pd.notna(row.get('in_reply_to_user_id', None)) else None,
                 language=str(row.get('language', '')) if pd.notna(row.get('language', None)) else None,
                 in_reply_to_username=str(row.get('in_reply_to_username', '')) if pd.notna(row.get('in_reply_to_username', None)) else None,
                 quoted_tweet_id=str(row.get('quoted_tweet_id', '')) if pd.notna(row.get('quoted_tweet_id', None)) else None,
