@@ -1,3 +1,4 @@
+import asyncio
 import os
 from typing import List, Optional
 from apify_client import ApifyClientAsync
@@ -72,15 +73,26 @@ class ActorRunner:
         """
 
         client = ApifyClientAsync(config.api_key)
+        wait_secs = min(config.timeout_secs, 60)
+        hard_timeout_secs = wait_secs + 15
 
-        run = await client.actor(config.actor_id).call(
-            run_input=run_input,
-            max_items=config.max_data_entities,
-            timeout_secs=config.timeout_secs,
-            # If not set, the client will wait indefinitely for the run to finish. Ensure we don't wait forever.
-            wait_secs=config.timeout_secs + 5,
-            memory_mbytes=config.memory_mb,
-        )
+        try:
+            run = await asyncio.wait_for(
+                client.actor(config.actor_id).call(
+                    run_input=run_input,
+                    max_items=config.max_data_entities,
+                    timeout_secs=wait_secs,
+                    # If not set, the client will wait indefinitely for the run to finish.
+                    wait_secs=wait_secs,
+                    memory_mbytes=config.memory_mb,
+                ),
+                timeout=hard_timeout_secs,
+            )
+        except asyncio.TimeoutError as exc:
+            raise ActorRunError(
+                f"Actor ({config.actor_id}) [{config.debug_info}] exceeded hard timeout "
+                f"of {hard_timeout_secs}s"
+            ) from exc
 
         # We want a success status. Timeout is also okay because it will return partial results.
         if "status" not in run or not (
@@ -90,7 +102,28 @@ class ActorRunner:
             raise ActorRunError(
                 f"Actor ({config.actor_id}) [{config.debug_info}] failed: {run}"
             )
-        iterator = client.dataset(run["defaultDatasetId"]).iterate_items()
-        items = [i async for i in iterator]
 
+        try:
+            iterator = client.dataset(run["defaultDatasetId"]).iterate_items()
+            items = await asyncio.wait_for(
+                _collect_items(iterator, config.max_data_entities), timeout=10
+            )
+        except asyncio.TimeoutError as exc:
+            raise ActorRunError(
+                f"Actor ({config.actor_id}) [{config.debug_info}] dataset read exceeded timeout"
+            ) from exc
+
+        bt.logging.info(
+            f"Actor ({config.actor_id}) [{config.debug_info}] returned {len(items)} items "
+            f"with status {run.get('status')}"
+        )
         return items
+
+
+async def _collect_items(iterator, max_items: int) -> List[dict]:
+    items = []
+    async for item in iterator:
+        items.append(item)
+        if len(items) >= max_items:
+            break
+    return items

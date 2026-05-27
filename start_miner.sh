@@ -1,9 +1,9 @@
 #!/bin/bash
-# data_clawd — SN13 Bittensor miner startup script
+# data_clawd - SN13 Bittensor miner startup script
 export PYTHONPATH=/Users/chriskehl/data-universe
 cd /Users/chriskehl/data-universe
 set -a && source .env && set +a
-exec python3 neurons/miner.py \
+exec python3 neurons/miner_delisting_safe.py \
   --wallet.name validator \
   --wallet.hotkey default \
   --netuid 13 \
