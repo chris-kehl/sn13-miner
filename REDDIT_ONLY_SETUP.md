@@ -4,12 +4,14 @@ This guide explains how to run the Bittensor SN13 Data Universe miner in **Reddi
 
 ## Overview
 
+**⚠️ WARNING**: Reddit-only mode will result in **minimal or no emissions**. The SN13 scoring system weights Reddit at 60% and X/Twitter at 40%. Without X/Twitter data, your effective size and coverage will be significantly reduced, resulting in minimal or no emissions. This mode is only recommended for testing or if you cannot obtain an Apify API token.
+
 Running in Reddit-only mode means:
 - ✅ No Apify API token required (saves $$$)
 - ✅ Scrape Reddit data using public JSON API
 - ✅ Optional authenticated scraping for higher rate limits
 - ✅ Optional Tor routing for privacy and IP rotation
-- ❌ No X/Twitter data (lower data diversity)
+- ❌ **No X/Twitter data (results in ~60% lower emissions)**
 
 ## Quick Start
 
@@ -226,7 +228,8 @@ This will:
 | YouTube Data | ❌ No | ✅ Yes |
 | Data Diversity | Lower | Higher |
 | Monthly Cost | Free | ~$50-200 |
-| Ranking Potential | Good | Better |
+| **Expected Emissions** | **~0-10%** | **100%** |
+| **Ranking Potential** | **Poor (risk of delisting)** | **Good** |
 
 ## Support
 
@@ -245,4 +248,10 @@ If you previously ran with Apify:
 
 ---
 
-**Note**: While Reddit-only mode reduces costs, it may also reduce your data diversity score. Monitor your miner ranking and consider adding Apify if your rank drops significantly.
+**⚠️ CRITICAL WARNING**: Reddit-only mode will result in **minimal or no emissions** due to the SN13 scoring system. The network weights Reddit at 60% and X/Twitter at 40%. Without X/Twitter data, your effective size and coverage will be significantly reduced. **This mode is only recommended for testing or if you cannot obtain an Apify API token.**
+
+To restore emissions, you MUST:
+1. Sign up for Apify at https://console.apify.com/
+2. Get an API token from Settings -> Integrations
+3. Add `APIFY_API_TOKEN=your_token` to your `.env` file
+4. Ensure the X.apidojo scraper is in your `scraping/config/scraping_config.json`

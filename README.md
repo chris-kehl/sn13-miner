@@ -28,16 +28,18 @@ export $(cat .env | xargs)
 
 ## 🚀 Getting Started
 
-### Reddit-Only Mode (No Apify Required)
+### Reddit + X/Twitter Mode (Recommended for Maximum Emissions)
 
-This repository can run in **Reddit-only mode** which does not require an Apify API token. The miner will scrape data from Reddit using the public JSON API (no authentication required) or with authenticated PRAW (higher rate limits).
+**IMPORTANT**: To receive emissions on SN13, you MUST configure both Reddit AND X/Twitter scraping. The scoring system weights Reddit at 60% and X/Twitter at 40%. Without X/Twitter data, your emissions will be significantly reduced or zero.
+
+This repository supports both Reddit and X/Twitter scraping for maximum emissions. Reddit scraping uses the public JSON API (no authentication required) or authenticated PRAW (higher rate limits). X/Twitter scraping requires an Apify API token.
 
 ### Prerequisites
 
 1. **Python 3.10+** is required
 2. **Bittensor Wallet** with registered hotkey on subnet 13
 3. **PM2** for process management (recommended)
-4. **Apify API Token** - ONLY required if you want to scrape X/Twitter data (optional)
+4. **Apify API Token** - **REQUIRED** for X/Twitter scraping (contributes 40% of scoring weight)
 
 ### Tor Setup for Reddit (Optional but Recommended)
 
@@ -109,7 +111,7 @@ export $(cat .env | xargs)
 - `TOR_PROXY_URL` - Tor SOCKS5 proxy URL (e.g., `socks5://127.0.0.1:9050`)
 - `TOR_ENABLED` - Set to `true` to route Reddit traffic through Tor
 
-**Note**: Apify API Token is NOT required for Reddit-only mode. Only set this if you want to use X/Twitter scraping.
+**Note**: Apify API Token is **REQUIRED** for X/Twitter scraping, which contributes 40% of the scoring weight. Without X/Twitter data, your emissions will be significantly reduced or zero. See the Apify Configuration section in `.env.example` for setup instructions.
 
 ### Running the Miner
 
