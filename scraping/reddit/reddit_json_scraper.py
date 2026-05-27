@@ -219,7 +219,13 @@ class RedditJsonScraper(Scraper):
             keywords: List of keywords to search for
             keyword_mode: "any" (OR logic) or "all" (AND logic) for keyword matching
             start_datetime: Earliest datetime for content (UTC)
-            end_datetime: Latest datetime for content (UTC)
+            end_datetime: Latest datetime for content (UTC). Treated as advisory
+                in on-demand mode: Reddit's search/listing endpoints always
+                return the freshest posts regardless of the requested range,
+                so we never reject a post for being "too new" - we just keep
+                whatever matches the keywords and is not older than
+                ``start_datetime``. (Discord-reported root cause of silent
+                zero-emission OD runs.)
             limit: Maximum number of items to return (max 100 per request)
 
         Returns:
@@ -235,6 +241,15 @@ class RedditJsonScraper(Scraper):
             f"On-demand scrape with usernames={usernames}, subreddit={subreddit}, "
             f"keywords={keywords}, keyword_mode={keyword_mode}, start={start_datetime}, end={end_datetime}"
         )
+
+        # On-demand jobs from validators may carry an ``end_datetime`` weeks or
+        # months in the past (historical date window). Reddit's search and
+        # listing endpoints DO NOT honor those windows - they return fresh
+        # posts. If we enforced ``end_datetime`` we would reject ~every result
+        # as "too new" and submit zero data, which silently tanks emissions.
+        # We keep ``start_datetime`` as a soft floor (still reject genuinely
+        # ancient content) but skip the upper bound entirely for OD.
+        od_end_datetime = None
 
         contents = []
         limit = min(limit, 100)  # Reddit API max is 100
@@ -253,7 +268,7 @@ class RedditJsonScraper(Scraper):
 
                             for post_data in posts:
                                 content = self._parse_post(post_data)
-                                if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, end_datetime):
+                                if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, od_end_datetime):
                                     contents.append(content)
 
                             # Get user's comments
@@ -262,7 +277,7 @@ class RedditJsonScraper(Scraper):
 
                             for comment_data in comments:
                                 content = self._parse_comment(comment_data)
-                                if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, end_datetime):
+                                if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, od_end_datetime):
                                     contents.append(content)
                         except Exception as e:
                             bt.logging.warning(f"Failed to scrape user '{username}': {e}")
@@ -301,7 +316,7 @@ class RedditJsonScraper(Scraper):
                         else:
                             content = self._parse_post(post_data)  # Default to post parsing
 
-                        if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, end_datetime):
+                        if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, od_end_datetime):
                             contents.append(content)
 
         except Exception as e:
