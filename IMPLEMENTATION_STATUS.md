@@ -1,7 +1,14 @@
 # PR #842 Implementation Status
 
 ## Summary
-All changes from PR #842 have been successfully implemented and verified.
+All changes from PR #842 have been successfully implemented and verified. The miner is now configured for **Reddit-only mode** (no Apify/X scraping) as requested.
+
+## Reddit-Only Mode Configuration
+The miner has been configured to run with only Reddit scraping (no X/Twitter via Apify). This means:
+- ✅ Only Reddit.json scraper is active
+- ✅ X.apidojo scraper has been removed
+- ✅ Tor support is available for Reddit authentication
+- ⚠️ **Important**: Without X/Twitter data, emissions will be significantly reduced (~60% lower) due to the 60/40 Reddit/X scoring weight on SN13
 
 ## Changes Verified
 

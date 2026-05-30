@@ -1,6 +1,45 @@
-# Summary of Changes for Reddit-Only Mode
+# Summary of Changes for Reddit-Only Mode with PR #842
 
-This document summarizes all changes made to configure the Bittensor SN13 Data Universe miner to run in **Reddit-only mode** with optional Tor support.
+This document summarizes all changes made to configure the Bittensor SN13 Data Universe miner to run in **Reddit-only mode** with PR #842 updates implemented.
+
+## PR #842 Changes Implemented
+
+### Core State Updates
+- **STATE_VERSION = 11** in `rewards/miner_scorer.py` - Resets S3 boosts/credibility/effective_size for per-file fabrication detection
+- **SCRAPED_AT_REQUIRED_DATE removed** from `common/constants.py` - scraped_at is now always required
+
+### Validation Updates
+- **Reddit validation** (`scraping/reddit/utils.py`): `validate_scraped_at()` now returns ValidationResult when scraped_at is None with reason "scraped_at is required"
+- **X/Twitter validation** (`scraping/x/utils.py`): Same update for X content validation
+
+### On-Demand Reward Formula (vali_utils/on_demand/on_demand_validation.py)
+New reward multiplier tuning constants implemented:
+- `SPEED_HALF_LIFE_S = 45.0`
+- `VOLUME_SHORTFALL_EXPONENT = 1.3`
+- `VOLUME_OVER_LOG_COEF = 0.15`
+- `VOLUME_OVER_BONUS_CAP = 0.25`
+- `VOLUME_OPEN_REF = 1000`
+- `VOLUME_OPEN_MAX = 1.5`
+- New `_speed_multiplier()` function with half-life decay
+- New `_volume_multiplier()` function with sub-linear/log-capped logic
+
+### S3 Validation Improvements (vali_utils/s3_utils.py)
+- `num_entities` increased from 15 to 20 for scraper validation
+- Schema check now includes type column: `SELECT name, type FROM parquet_schema`
+- `scraped_at`/`scrapedAt` dtype validation (must be BYTE_ARRAY/string)
+- Size-weighted random shuffle for file sampling (prevents bait file positioning)
+- Invariant: None entities from `_create_data_entity` cause immediate scraper failure
+- Improved error messages (removed file_key from some warnings)
+
+### S3 Uploader (upload_utils/s3_uploader.py)
+- `_to_iso_string()` function to coerce scraped_at to ISO strings
+- Applied to both Reddit (scrapedAt) and X/Twitter (scraped_at) columns
+
+### Test Updates
+- `tests/scraping/reddit/test_utils.py`: `test_scraped_at_none_fails()` updated
+- `tests/scraping/x/test_utils.py`: `test_scraped_at_none_fails()` updated
+
+## Reddit-Only Mode Configuration
 
 ## Files Modified
 
