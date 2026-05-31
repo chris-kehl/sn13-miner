@@ -29,21 +29,37 @@ class RedditJsonScraper(Scraper):
     in your .env file to enable Tor routing.
     """
 
-    USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko)"
+    # Multiple User-Agents to rotate through for better success rate
+    USER_AGENTS = [
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:121.0) Gecko/20100101 Firefox/121.0",
+    ]
     BASE_URL = "https://www.reddit.com"
 
     # Rate limiting settings
-    REQUEST_TIMEOUT = 10  # seconds
-    MAX_RETRIES = 3
-    RETRY_DELAY = 2  # seconds
+    REQUEST_TIMEOUT = 15  # seconds - increased for better reliability
+    MAX_RETRIES = 5  # increased retries
+    RETRY_DELAY = 3  # seconds - increased base delay
+    MAX_RETRY_DELAY = 60  # maximum backoff
     
     # Tor proxy settings (loaded from environment)
     TOR_ENABLED = os.getenv("TOR_ENABLED", "false").lower() == "true"
     TOR_PROXY_URL = os.getenv("TOR_PROXY_URL", "socks5://127.0.0.1:9050")
 
-    def _get_session(self):
+    def _get_session(self, user_agent_index=0):
         """Create an aiohttp session, optionally routed through Tor."""
-        headers = {"User-Agent": self.USER_AGENT}
+        user_agent = self.USER_AGENTS[user_agent_index % len(self.USER_AGENTS)]
+        headers = {
+            "User-Agent": user_agent,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip, deflate, br",
+            "DNT": "1",
+            "Connection": "keep-alive",
+        }
         
         if self.TOR_ENABLED:
             bt.logging.info(f"Using Tor proxy: {self.TOR_PROXY_URL}")
@@ -64,64 +80,82 @@ class RedditJsonScraper(Scraper):
 
         results: List[ValidationResult] = []
 
-        async with self._get_session() as session:
-            for entity in entities:
-                # 1) Basic URI sanity check
-                if not is_valid_reddit_url(entity.uri):
-                    results.append(
-                        ValidationResult(
-                            is_valid=False,
-                            reason="Invalid URI.",
-                            content_size_bytes_validated=entity.content_size_bytes,
-                        )
-                    )
-                    continue
+        # Try with different User-Agents if we get 403 errors
+        for ua_index in range(len(self.USER_AGENTS)):
+            async with self._get_session(ua_index) as session:
+                validation_results = await self._validate_with_session(entities, session)
+                # If we got successful results, return them
+                if validation_results and not any(not result.is_valid and "403" in result.reason for result in validation_results):
+                    return validation_results
+                # If this wasn't the last User-Agent, try the next one
+                if ua_index < len(self.USER_AGENTS) - 1:
+                    bt.logging.warning(f"Validation attempt {ua_index + 1} failed with 403, trying next User-Agent...")
+                    await asyncio.sleep(2)  # Brief pause between attempts
+                results = validation_results
+        return results
 
-                # 2) Decode RedditContent blob
-                try:
-                    ent_content = RedditContent.from_data_entity(entity)
-                except Exception:
-                    results.append(
-                        ValidationResult(
-                            is_valid=False,
-                            reason="Failed to decode data entity.",
-                            content_size_bytes_validated=entity.content_size_bytes,
-                        )
+    async def _validate_with_session(self, entities: List[DataEntity], session: aiohttp.ClientSession) -> List[ValidationResult]:
+        """
+        Validate entities with a specific session.
+        """
+        results: List[ValidationResult] = []
+        for entity in entities:
+            # 1) Basic URI sanity check
+            if not is_valid_reddit_url(entity.uri):
+                results.append(
+                    ValidationResult(
+                        is_valid=False,
+                        reason="Invalid URI.",
+                        content_size_bytes_validated=entity.content_size_bytes,
                     )
-                    continue
-
-                # 3) Fetch live data from Reddit's JSON API
-                try:
-                    live_content = await self._fetch_content_from_url(session, ent_content.url, ent_content.data_type)
-                except Exception as e:
-                    bt.logging.error(f"Failed to retrieve content for {entity.uri}: {e}")
-                    results.append(
-                        ValidationResult(
-                            is_valid=False,
-                            reason="Failed to retrieve submission/comment from Reddit.",
-                            content_size_bytes_validated=entity.content_size_bytes,
-                        )
-                    )
-                    continue
-
-                # 4) Live content object exists?
-                if not live_content:
-                    results.append(
-                        ValidationResult(
-                            is_valid=False,
-                            reason="Reddit content not found or invalid.",
-                            content_size_bytes_validated=entity.content_size_bytes,
-                        )
-                    )
-                    continue
-
-                # 5) Field-by-field validation
-                validation_result = validate_reddit_content(
-                    actual_content=live_content,
-                    entity_to_validate=entity,
                 )
+                continue
 
-                results.append(validation_result)
+            # 2) Decode RedditContent blob
+            try:
+                ent_content = RedditContent.from_data_entity(entity)
+            except Exception:
+                results.append(
+                    ValidationResult(
+                        is_valid=False,
+                        reason="Failed to decode data entity.",
+                        content_size_bytes_validated=entity.content_size_bytes,
+                    )
+                )
+                continue
+
+            # 3) Fetch live data from Reddit's JSON API
+            try:
+                live_content = await self._fetch_content_from_url(session, ent_content.url, ent_content.data_type)
+            except Exception as e:
+                bt.logging.error(f"Failed to retrieve content for {entity.uri}: {e}")
+                results.append(
+                    ValidationResult(
+                        is_valid=False,
+                        reason="Failed to retrieve submission/comment from Reddit.",
+                        content_size_bytes_validated=entity.content_size_bytes,
+                    )
+                )
+                continue
+
+            # 4) Live content object exists?
+            if not live_content:
+                results.append(
+                    ValidationResult(
+                        is_valid=False,
+                        reason="Reddit content not found or invalid.",
+                        content_size_bytes_validated=entity.content_size_bytes,
+                    )
+                )
+                continue
+
+            # 5) Field-by-field validation
+            validation_result = validate_reddit_content(
+                actual_content=live_content,
+                entity_to_validate=entity,
+            )
+
+            results.append(validation_result)
 
         return results
 
@@ -149,24 +183,39 @@ class RedditJsonScraper(Scraper):
         sort = self._get_sort_for_date_range(scrape_config.date_range.end)
 
         contents = []
-        try:
-            async with self._get_session() as session:
-                # Fetch posts from the subreddit
-                # IMPORTANT: raw_json=1 returns unescaped text (e.g., ">" instead of "&gt;")
-                # This matches PRAW output format for consistent validation with miners
-                url = f"{self.BASE_URL}/r/{subreddit_name}/{sort}.json?limit={limit}&raw_json=1"
-                posts = await self._fetch_posts(session, url)
+        # Try with different User-Agents if we get 403 errors
+        for ua_index in range(len(self.USER_AGENTS)):
+            try:
+                async with self._get_session(ua_index) as session:
+                    # Fetch posts from the subreddit
+                    # IMPORTANT: raw_json=1 returns unescaped text (e.g., ">" instead of "&gt;")
+                    # This matches PRAW output format for consistent validation with miners
+                    url = f"{self.BASE_URL}/r/{subreddit_name}/{sort}.json?limit={limit}&raw_json=1"
+                    posts = await self._fetch_posts(session, url)
 
-                for post_data in posts:
-                    content = self._parse_post(post_data)
-                    if content:
-                        contents.append(content)
+                    # If we got posts, break out of the retry loop
+                    if posts:
+                        for post_data in posts:
+                            content = self._parse_post(post_data)
+                            if content:
+                                contents.append(content)
+                        break
+                    
+                    # If we didn't get posts and this isn't the last User-Agent, try the next one
+                    if ua_index < len(self.USER_AGENTS) - 1:
+                        bt.logging.warning(f"Scrape attempt {ua_index + 1} returned no results, trying next User-Agent...")
+                        await asyncio.sleep(2)  # Brief pause between attempts
 
-        except Exception as e:
-            bt.logging.error(
-                f"Failed to scrape reddit using subreddit {subreddit_name}: {traceback.format_exc()}."
-            )
-            return []
+            except Exception as e:
+                bt.logging.error(
+                    f"Failed to scrape reddit using subreddit {subreddit_name} with User-Agent {ua_index}: {traceback.format_exc()}."
+                )
+                # If this isn't the last User-Agent, try the next one
+                if ua_index < len(self.USER_AGENTS) - 1:
+                    bt.logging.warning(f"Scrape attempt {ua_index + 1} failed, trying next User-Agent...")
+                    await asyncio.sleep(2)  # Brief pause between attempts
+                    continue
+                return []
 
         # Filter out NSFW content with media
         filtered_contents = []
@@ -315,7 +364,7 @@ class RedditJsonScraper(Scraper):
 
     async def _fetch_posts(self, session: aiohttp.ClientSession, url: str) -> List[dict]:
         """
-        Fetch posts from Reddit's JSON API with retry logic.
+        Fetch posts from Reddit's JSON API with retry logic and exponential backoff.
 
         Returns:
             List of post/comment data dictionaries
@@ -324,16 +373,32 @@ class RedditJsonScraper(Scraper):
             try:
                 async with session.get(url, timeout=self.REQUEST_TIMEOUT) as response:
                     if response.status == 429:
-                        # Rate limited, wait and retry
-                        retry_after = int(response.headers.get("Retry-After", self.RETRY_DELAY))
-                        bt.logging.warning(f"Rate limited, waiting {retry_after}s before retry...")
-                        await asyncio.sleep(retry_after)
+                        # Rate limited, use exponential backoff
+                        retry_delay = min(self.RETRY_DELAY * (2 ** attempt), self.MAX_RETRY_DELAY)
+                        bt.logging.warning(f"Rate limited (429), waiting {retry_delay}s before retry {attempt + 1}/{self.MAX_RETRIES}...")
+                        await asyncio.sleep(retry_delay)
                         continue
+
+                    if response.status == 403:
+                        # Forbidden - Reddit is blocking this request
+                        retry_delay = min(self.RETRY_DELAY * (2 ** attempt), self.MAX_RETRY_DELAY)
+                        bt.logging.warning(f"Got 403 Forbidden from Reddit, waiting {retry_delay}s before retry {attempt + 1}/{self.MAX_RETRIES}...")
+                        if attempt < self.MAX_RETRIES - 1:
+                            await asyncio.sleep(retry_delay)
+                            # Try with a different User-Agent on next attempt
+                            continue
+                        bt.logging.error(f"Failed to fetch from Reddit after {self.MAX_RETRIES} attempts due to 403 Forbidden. Consider enabling Tor with TOR_ENABLED=true in your .env file.")
+                        return []
+
+                    if response.status == 404:
+                        bt.logging.warning(f"Got 404 Not Found from {url} - subreddit or post may not exist")
+                        return []
 
                     if response.status != 200:
                         bt.logging.warning(f"Got status {response.status} from {url}")
                         if attempt < self.MAX_RETRIES - 1:
-                            await asyncio.sleep(self.RETRY_DELAY)
+                            retry_delay = min(self.RETRY_DELAY * (2 ** attempt), self.MAX_RETRY_DELAY)
+                            await asyncio.sleep(retry_delay)
                             continue
                         return []
 
@@ -353,14 +418,17 @@ class RedditJsonScraper(Scraper):
             except asyncio.TimeoutError:
                 bt.logging.warning(f"Timeout fetching {url}, attempt {attempt + 1}/{self.MAX_RETRIES}")
                 if attempt < self.MAX_RETRIES - 1:
-                    await asyncio.sleep(self.RETRY_DELAY)
+                    retry_delay = min(self.RETRY_DELAY * (2 ** attempt), self.MAX_RETRY_DELAY)
+                    await asyncio.sleep(retry_delay)
                     continue
             except Exception as e:
                 bt.logging.error(f"Error fetching {url}: {e}")
                 if attempt < self.MAX_RETRIES - 1:
-                    await asyncio.sleep(self.RETRY_DELAY)
+                    retry_delay = min(self.RETRY_DELAY * (2 ** attempt), self.MAX_RETRY_DELAY)
+                    await asyncio.sleep(retry_delay)
                     continue
 
+        bt.logging.error(f"Failed to fetch from Reddit after {self.MAX_RETRIES} attempts")
         return []
 
     async def _fetch_content_from_url(

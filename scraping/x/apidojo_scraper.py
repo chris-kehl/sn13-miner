@@ -27,11 +27,95 @@ class ApiDojoTwitterScraper(Scraper):
     # As of 2/5/24 this actor only takes 256 MB in the default config so we can run a full batch without hitting shared actor memory limits.
     concurrent_validates_semaphore = threading.BoundedSemaphore(20)
 
+    # Budget tracking
+    _budget_warning_threshold = 0.8  # Warn at 80% of budget
+    _budget_critical_threshold = 0.95  # Stop at 95% of budget
+    _last_budget_check = 0
+    _budget_check_interval = 3600  # Check budget every hour
+
     def __init__(self, runner: ActorRunner = ActorRunner()):
         self.runner = runner
+        self._budget_exceeded = False
+
+    async def _check_budget(self) -> bool:
+        """Check if Apify budget is within acceptable limits.
+        
+        Returns True if budget is OK, False if budget is exceeded.
+        """
+        import time
+        current_time = time.time()
+        
+        # Only check budget periodically to avoid API calls
+        if current_time - self._last_budget_check < self._budget_check_interval:
+            return not self._budget_exceeded
+        
+        self._last_budget_check = current_time
+        
+        try:
+            from apify_client import ApifyClientAsync
+            import os
+            
+            api_key = os.getenv("APIFY_API_TOKEN")
+            if not api_key:
+                bt.logging.warning("APIFY_API_TOKEN not set, cannot check budget")
+                return True
+            
+            client = ApifyClientAsync(api_key)
+            
+            # Get user info including usage
+            user_info = await client.user().get()
+            
+            if user_info and "usage" in user_info:
+                usage = user_info["usage"]
+                monthly_usage = usage.get("monthlyUsage", {})
+                
+                # Get USD usage
+                usd_usage = monthly_usage.get("USD", 0)
+                
+                # Get plan limits (default to $7.75 which is the free tier)
+                plan = user_info.get("plan", {})
+                plan_max = plan.get("maxMonthlyUsageUsd", 7.75)
+                
+                usage_ratio = usd_usage / plan_max if plan_max > 0 else 0
+                
+                bt.logging.info(f"Apify budget: ${usd_usage:.2f} / ${plan_max:.2f} ({usage_ratio*100:.1f}% used)")
+                
+                if usage_ratio >= self._budget_critical_threshold:
+                    bt.logging.error(
+                        f"Apify budget CRITICAL: ${usd_usage:.2f} / ${plan_max:.2f} ({usage_ratio*100:.1f}% used). "
+                        f"Stopping X/Twitter scraping to avoid overage charges. "
+                        f"Please upgrade your Apify plan or wait for the next billing cycle."
+                    )
+                    self._budget_exceeded = True
+                    return False
+                elif usage_ratio >= self._budget_warning_threshold:
+                    bt.logging.warning(
+                        f"Apify budget WARNING: ${usd_usage:.2f} / ${plan_max:.2f} ({usage_ratio*100:.1f}% used). "
+                        f"Consider upgrading your Apify plan to avoid service interruption."
+                    )
+                else:
+                    self._budget_exceeded = False
+            
+            return True
+            
+        except Exception as e:
+            bt.logging.warning(f"Failed to check Apify budget: {e}. Allowing scrape to proceed.")
+            return True
 
     async def validate(self, entities: List[DataEntity], allow_low_engagement: bool = False) -> List[ValidationResult]:
         """Validate the correctness of a DataEntity by URI."""
+        
+        # Check budget before validating
+        if not await self._check_budget():
+            bt.logging.error("Apify budget exceeded. Skipping X/Twitter validation.")
+            return [
+                ValidationResult(
+                    is_valid=False,
+                    reason="Apify budget exceeded. Please upgrade your plan or wait for next billing cycle.",
+                    content_size_bytes_validated=entity.content_size_bytes,
+                )
+                for entity in entities
+            ]
 
         async def validate_entity(entity) -> ValidationResult:
             if not utils.is_valid_twitter_url(entity.uri):
@@ -145,6 +229,11 @@ class ApiDojoTwitterScraper(Scraper):
             scrape_config: Configuration for scraping
             allow_low_engagement: If True, disables spam/engagement filtering (for OnDemand API)
         """
+        
+        # Check budget before scraping
+        if not await self._check_budget():
+            bt.logging.error("Apify budget exceeded. Skipping X/Twitter scrape.")
+            return []
         # Construct the query string.
         date_format = "%Y-%m-%d_%H:%M:%S_UTC"
 
