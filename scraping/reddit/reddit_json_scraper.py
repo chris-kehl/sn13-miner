@@ -276,71 +276,87 @@ class RedditJsonScraper(Scraper):
         contents = []
         limit = min(limit, 100)  # Reddit API max is 100
 
-        try:
-            async with aiohttp.ClientSession(headers={"User-Agent": self.USER_AGENT}) as session:
+        # Try with different User-Agents if we get 403 errors
+        for ua_index in range(len(self.USER_AGENTS)):
+            try:
+                async with self._get_session(ua_index) as session:
 
-                # Case 1: Search by usernames
-                if usernames:
-                    for username in usernames:
-                        try:
-                            # Get user's posts
-                            # raw_json=1 returns unescaped text to match PRAW output
-                            posts_url = f"{self.BASE_URL}/user/{username}/submitted.json?limit={limit}&raw_json=1"
-                            posts = await self._fetch_posts(session, posts_url)
+                    # Case 1: Search by usernames
+                    if usernames:
+                        for username in usernames:
+                            try:
+                                # Get user's posts
+                                # raw_json=1 returns unescaped text to match PRAW output
+                                posts_url = f"{self.BASE_URL}/user/{username}/submitted.json?limit={limit}&raw_json=1"
+                                posts = await self._fetch_posts(session, posts_url)
 
-                            for post_data in posts:
-                                content = self._parse_post(post_data)
-                                if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, end_datetime):
-                                    contents.append(content)
+                                for post_data in posts:
+                                    content = self._parse_post(post_data)
+                                    if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, end_datetime):
+                                        contents.append(content)
 
-                            # Get user's comments
-                            comments_url = f"{self.BASE_URL}/user/{username}/comments.json?limit={limit}&raw_json=1"
-                            comments = await self._fetch_posts(session, comments_url)
+                                # Get user's comments
+                                comments_url = f"{self.BASE_URL}/user/{username}/comments.json?limit={limit}&raw_json=1"
+                                comments = await self._fetch_posts(session, comments_url)
 
-                            for comment_data in comments:
-                                content = self._parse_comment(comment_data)
-                                if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, end_datetime):
-                                    contents.append(content)
-                        except Exception as e:
-                            bt.logging.warning(f"Failed to scrape user '{username}': {e}")
-                            continue
+                                for comment_data in comments:
+                                    content = self._parse_comment(comment_data)
+                                    if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, end_datetime):
+                                        contents.append(content)
+                            except Exception as e:
+                                bt.logging.warning(f"Failed to scrape user '{username}': {e}")
+                                continue
 
-                # Case 2: Search by subreddit (with optional keywords)
-                else:
-                    subreddit_name = subreddit.removeprefix("r/") if subreddit.startswith('r/') else subreddit
-
-                    # If we have keywords, use Reddit's search functionality
-                    # raw_json=1 returns unescaped text to match PRAW output
-                    if keywords:
-                        if keyword_mode == "all":
-                            search_query = ' AND '.join(f'"{keyword}"' for keyword in keywords)
-                        else:  # keyword_mode == "any"
-                            search_query = ' OR '.join(f'"{keyword}"' for keyword in keywords)
-
-                        url = f"{self.BASE_URL}/r/{subreddit_name}/search.json?q={search_query}&restrict_sr=1&limit={limit}&sort=new&raw_json=1"
+                    # Case 2: Search by subreddit (with optional keywords)
                     else:
-                        # No keywords, just get recent posts
-                        url = f"{self.BASE_URL}/r/{subreddit_name}/new.json?limit={limit}&raw_json=1"
+                        subreddit_name = subreddit.removeprefix("r/") if subreddit.startswith('r/') else subreddit
 
-                    posts = await self._fetch_posts(session, url)
+                        # If we have keywords, use Reddit's search functionality
+                        # raw_json=1 returns unescaped text to match PRAW output
+                        if keywords:
+                            if keyword_mode == "all":
+                                search_query = ' AND '.join(f'"{keyword}"' for keyword in keywords)
+                            else:  # keyword_mode == "any"
+                                search_query = ' OR '.join(f'"{keyword}"' for keyword in keywords)
 
-                    for post_data in posts:
-                        # Check if it's a post or comment based on kind
-                        kind = post_data.get("kind", "")
-                        if kind == "t3":  # Post
-                            content = self._parse_post(post_data)
-                        elif kind == "t1":  # Comment
-                            content = self._parse_comment(post_data)
+                            url = f"{self.BASE_URL}/r/{subreddit_name}/search.json?q={search_query}&restrict_sr=1&limit={limit}&sort=new&raw_json=1"
                         else:
-                            content = self._parse_post(post_data)  # Default to post parsing
+                            # No keywords, just get recent posts
+                            url = f"{self.BASE_URL}/r/{subreddit_name}/new.json?limit={limit}&raw_json=1"
 
-                        if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, end_datetime):
-                            contents.append(content)
+                        posts = await self._fetch_posts(session, url)
 
-        except Exception as e:
-            bt.logging.error(f"Failed to perform on-demand scrape: {e}")
-            bt.logging.error(traceback.format_exc())
-            return []
+                        for post_data in posts:
+                            # Check if it's a post or comment based on kind
+                            kind = post_data.get("kind", "")
+                            if kind == "t3":  # Post
+                                content = self._parse_post(post_data)
+                            elif kind == "t1":  # Comment
+                                content = self._parse_comment(post_data)
+                            else:
+                                content = self._parse_post(post_data)  # Default to post parsing
+
+                            if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, end_datetime):
+                                contents.append(content)
+                    
+                    # If we got content, break out of the retry loop
+                    if contents:
+                        break
+                    
+                    # If this wasn't the last User-Agent, try the next one
+                    if ua_index < len(self.USER_AGENTS) - 1:
+                        bt.logging.warning(f"On-demand scrape attempt {ua_index + 1} returned no results, trying next User-Agent...")
+                        await asyncio.sleep(2)  # Brief pause between attempts
+
+            except Exception as e:
+                bt.logging.error(f"Failed to perform on-demand scrape with User-Agent {ua_index}: {e}")
+                bt.logging.error(traceback.format_exc())
+                # If this wasn't the last User-Agent, try the next one
+                if ua_index < len(self.USER_AGENTS) - 1:
+                    bt.logging.warning(f"On-demand scrape attempt {ua_index + 1} failed, trying next User-Agent...")
+                    await asyncio.sleep(2)  # Brief pause between attempts
+                    continue
+                return []
 
         # Filter out NSFW content with media
         filtered_contents = []
