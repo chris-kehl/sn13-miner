@@ -4,6 +4,7 @@ import aiohttp
 import traceback
 import datetime as dt
 import bittensor as bt
+import urllib.parse
 from typing import List, Optional
 from common.data import DataEntity, DataLabel, DataSource
 from common.date_range import DateRange
@@ -175,13 +176,23 @@ class RedditJsonScraper(Scraper):
         )
         max_created_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=10)
 
-        # Filter out stale/future content and NSFW content with media
+        skip_media_posts = (
+            os.getenv("REDDIT_SCHEDULED_SKIP_MEDIA_POSTS", "true").lower()
+            in {"1", "true", "yes", "on"}
+        )
+
+        # Filter out stale/future content and rows likely to be dropped by S3 PR839 preflight.
         filtered_contents = []
+        skipped_media = 0
         for content in contents:
             if content.created_at < min_created_at or content.created_at > max_created_at:
                 bt.logging.trace(
                     f"Skipping out-of-range Reddit content: {content.url} at {content.created_at}"
                 )
+                continue
+            if skip_media_posts and content.media:
+                skipped_media += 1
+                bt.logging.trace(f"Skipping scheduled Reddit media content: {content.url}")
                 continue
             if content.is_nsfw and content.media:
                 bt.logging.trace(f"Skipping NSFW content with media: {content.url}")
@@ -190,7 +201,8 @@ class RedditJsonScraper(Scraper):
 
         bt.logging.success(
             f"Completed scrape for subreddit {subreddit_name}. Scraped {len(filtered_contents)} items "
-            f"(filtered out {len(contents) - len(filtered_contents)} stale/future/NSFW+media posts)."
+            f"(filtered out {len(contents) - len(filtered_contents)} stale/future/media posts; "
+            f"scheduled_media_skipped={skipped_media})."
         )
 
         # Convert to DataEntity objects
@@ -219,13 +231,7 @@ class RedditJsonScraper(Scraper):
             keywords: List of keywords to search for
             keyword_mode: "any" (OR logic) or "all" (AND logic) for keyword matching
             start_datetime: Earliest datetime for content (UTC)
-            end_datetime: Latest datetime for content (UTC). Treated as advisory
-                in on-demand mode: Reddit's search/listing endpoints always
-                return the freshest posts regardless of the requested range,
-                so we never reject a post for being "too new" - we just keep
-                whatever matches the keywords and is not older than
-                ``start_datetime``. (Discord-reported root cause of silent
-                zero-emission OD runs.)
+            end_datetime: Latest datetime for content (UTC)
             limit: Maximum number of items to return (max 100 per request)
 
         Returns:
@@ -242,17 +248,12 @@ class RedditJsonScraper(Scraper):
             f"keywords={keywords}, keyword_mode={keyword_mode}, start={start_datetime}, end={end_datetime}"
         )
 
-        # On-demand jobs from validators may carry an ``end_datetime`` weeks or
-        # months in the past (historical date window). Reddit's search and
-        # listing endpoints DO NOT honor those windows - they return fresh
-        # posts. If we enforced ``end_datetime`` we would reject ~every result
-        # as "too new" and submit zero data, which silently tanks emissions.
-        # We keep ``start_datetime`` as a soft floor (still reject genuinely
-        # ancient content) but skip the upper bound entirely for OD.
-        od_end_datetime = None
-
         contents = []
         limit = min(limit, 100)  # Reddit API max is 100
+        # Validator OD limits are often tiny. Overfetch candidates before local
+        # date/media/keyword filtering so a valid 2-row job is not lost because
+        # the first two Reddit search hits were filtered out.
+        search_fetch_limit = min(max(limit * 25, 50), 100)
 
         try:
             async with self._make_session() as session:
@@ -263,21 +264,21 @@ class RedditJsonScraper(Scraper):
                         try:
                             # Get user's posts
                             # raw_json=1 returns unescaped text to match PRAW output
-                            posts_url = f"{self.BASE_URL}/user/{username}/submitted.json?limit={limit}&raw_json=1"
+                            posts_url = f"{self.BASE_URL}/user/{username}/submitted.json?limit={search_fetch_limit}&raw_json=1"
                             posts = await self._fetch_posts(session, posts_url)
 
                             for post_data in posts:
                                 content = self._parse_post(post_data)
-                                if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, od_end_datetime):
+                                if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, end_datetime):
                                     contents.append(content)
 
                             # Get user's comments
-                            comments_url = f"{self.BASE_URL}/user/{username}/comments.json?limit={limit}&raw_json=1"
+                            comments_url = f"{self.BASE_URL}/user/{username}/comments.json?limit={search_fetch_limit}&raw_json=1"
                             comments = await self._fetch_posts(session, comments_url)
 
                             for comment_data in comments:
                                 content = self._parse_comment(comment_data)
-                                if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, od_end_datetime):
+                                if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, end_datetime):
                                     contents.append(content)
                         except Exception as e:
                             bt.logging.warning(f"Failed to scrape user '{username}': {e}")
@@ -294,17 +295,25 @@ class RedditJsonScraper(Scraper):
                             search_query = ' AND '.join(f'"{keyword}"' for keyword in keywords)
                         else:  # keyword_mode == "any"
                             search_query = ' OR '.join(f'"{keyword}"' for keyword in keywords)
+                        encoded_query = urllib.parse.urlencode({"q": search_query})
+                        relaxed_end_retry = False
 
                         if subreddit_name == "all":
                             # Global keyword search across all of Reddit.
-                            url = f"{self.BASE_URL}/r/all/search.json?q={search_query}&sort=top&t=week&limit=100&raw_json=1"
+                            url = f"{self.BASE_URL}/r/all/search.json?{encoded_query}&sort=new&t=week&limit={search_fetch_limit}&raw_json=1"
+                            relaxed_end_retry = (
+                                os.getenv("REDDIT_OD_RELAX_END_DATE_ON_EMPTY", "true").lower()
+                                in {"1", "true", "yes", "on"}
+                            )
                         else:
-                            url = f"{self.BASE_URL}/r/{subreddit_name}/search.json?q={search_query}&restrict_sr=1&limit={limit}&sort=new&raw_json=1"
+                            url = f"{self.BASE_URL}/r/{subreddit_name}/search.json?{encoded_query}&restrict_sr=1&limit={search_fetch_limit}&sort=new&raw_json=1"
                     else:
                         # No keywords, just get recent posts
-                        url = f"{self.BASE_URL}/r/{subreddit_name}/new.json?limit={limit}&raw_json=1"
+                        url = f"{self.BASE_URL}/r/{subreddit_name}/new.json?limit={search_fetch_limit}&raw_json=1"
+                        relaxed_end_retry = False
 
                     posts = await self._fetch_posts(session, url)
+                    parsed_contents = []
 
                     for post_data in posts:
                         # Check if it's a post or comment based on kind
@@ -316,8 +325,30 @@ class RedditJsonScraper(Scraper):
                         else:
                             content = self._parse_post(post_data)  # Default to post parsing
 
-                        if content and self._matches_criteria(content, keywords, keyword_mode, start_datetime, od_end_datetime):
-                            contents.append(content)
+                        if content:
+                            parsed_contents.append(content)
+                            if self._matches_criteria(content, keywords, keyword_mode, start_datetime, end_datetime):
+                                contents.append(content)
+
+                    if not contents and relaxed_end_retry and parsed_contents and end_datetime:
+                        relaxed_contents = [
+                            content
+                            for content in parsed_contents
+                            if self._matches_criteria(
+                                content,
+                                keywords,
+                                keyword_mode,
+                                start_datetime,
+                                None,
+                            )
+                        ]
+                        if relaxed_contents:
+                            bt.logging.info(
+                                "Reddit OD strict end_date filter returned 0; "
+                                f"using {len(relaxed_contents)} fresh r/all search results "
+                                f"for keywords={keywords}"
+                            )
+                            contents.extend(relaxed_contents)
 
         except Exception as e:
             bt.logging.error(f"Failed to perform on-demand scrape: {e}")
@@ -339,7 +370,7 @@ class RedditJsonScraper(Scraper):
 
         # Convert to DataEntity objects
         data_entities = []
-        for content in filtered_contents:
+        for content in filtered_contents[:limit]:
             data_entities.append(RedditContent.to_data_entity(content=content))
 
         return data_entities
