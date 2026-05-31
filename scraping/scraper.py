@@ -15,6 +15,7 @@ class ScraperId(str, Enum):
     REDDIT_CUSTOM = "Reddit.custom"
     REDDIT_JSON = "Reddit.json"
     REDDIT_MC = "Reddit.mc"
+    REDDIT_BS4 = "Reddit.bs4"
     X_MICROWORLDS = "X.microworlds"
     X_APIDOJO = "X.apidojo"
     X_QUACKER = "X.quacker"

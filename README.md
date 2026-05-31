@@ -28,6 +28,28 @@ export $(cat .env | xargs)
 
 ## 🚀 Getting Started
 
+### Reddit Scraping Options
+
+This repository supports multiple Reddit scraping methods:
+
+1. **BeautifulSoup Scraper (Recommended)** - Uses HTML parsing to avoid 403 errors
+2. **JSON API Scraper** - Uses Reddit's public JSON API (may encounter 403 errors)
+3. **Custom Scraper** - Uses authenticated PRAW for higher rate limits
+
+### BeautifulSoup Scraper (New - Recommended)
+
+The BeautifulSoup scraper is the recommended method for Reddit-only mode as it avoids 403 Forbidden errors:
+
+```bash
+# Update configuration to use BeautifulSoup scraper
+python scripts/fetch_dynamic_desirability.py
+
+# Run the miner
+python ./neurons/miner.py --wallet.name your-wallet --wallet.hotkey your-hotkey --netuid 13
+```
+
+See [README_BS4_SCRAPER.md](README_BS4_SCRAPER.md) for detailed documentation.
+
 ### Reddit + X/Twitter Mode (Recommended for Maximum Emissions)
 
 **IMPORTANT**: To receive emissions on SN13, you MUST configure both Reddit AND X/Twitter scraping. The scoring system weights Reddit at 60% and X/Twitter at 40%. Without X/Twitter data, your emissions will be significantly reduced or zero.

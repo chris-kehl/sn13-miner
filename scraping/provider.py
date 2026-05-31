@@ -5,6 +5,7 @@ from common.data import DataSource
 from scraping.reddit.reddit_custom_scraper import RedditCustomScraper
 from scraping.reddit.reddit_json_scraper import RedditJsonScraper
 from scraping.reddit.reddit_mc_scraper import RedditMCScraper
+from scraping.reddit.reddit_bs4_scraper import RedditBS4Scraper
 from scraping.scraper import Scraper, ScraperId
 
 
@@ -14,6 +15,7 @@ def _get_default_factories():
         ScraperId.REDDIT_CUSTOM: RedditCustomScraper,
         ScraperId.REDDIT_JSON: RedditJsonScraper,
         ScraperId.REDDIT_MC: RedditMCScraper,
+        ScraperId.REDDIT_BS4: RedditBS4Scraper,
     }
     
     # Only include X/Twitter scrapers if APIFY_API_TOKEN is set
