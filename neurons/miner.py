@@ -61,6 +61,7 @@ from scraping.scraper import ScrapeConfig, ScraperId
 from scraping.x.x_api_scraper import XApiScraper
 from scraping.reddit.reddit_custom_scraper import RedditCustomScraper
 from scraping.reddit.reddit_json_scraper import RedditJsonScraper
+from scraping.reddit.reddit_rss_scraper import RedditRssScraper
 import json
 
 from vali_utils.on_demand.output_models import create_organic_output_dict
@@ -763,13 +764,15 @@ class Miner:
                 )
 
             elif synapse.source == DataSource.REDDIT:
-                # Use RedditJsonScraper (no API keys required)
-                bt.logging.info("Using RedditJsonScraper (no API keys)")
-                scraper = RedditJsonScraper()
+                # Reddit's anonymous .json endpoints now 403 from datacenter
+                # IPs; the .rss path still serves 200, so use RedditRssScraper
+                # for OD requests.
+                bt.logging.info("Using RedditRssScraper (no API keys)")
+                scraper = RedditRssScraper()
 
                 if not scraper:
                     bt.logging.error(
-                        f"No scraper available for ID: {ScraperId.REDDIT_JSON}"
+                        f"No scraper available for ID: {ScraperId.REDDIT_RSS}"
                     )
                     synapse.data = []
                     return synapse
