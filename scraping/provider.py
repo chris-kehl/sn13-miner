@@ -4,6 +4,7 @@ from common.data import DataSource
 from scraping.reddit.reddit_custom_scraper import RedditCustomScraper
 from scraping.reddit.reddit_json_scraper import RedditJsonScraper
 from scraping.reddit.reddit_mc_scraper import RedditMCScraper
+from scraping.reddit.reddit_rss_scraper import RedditRssScraper
 from scraping.scraper import Scraper, ScraperId
 from scraping.x.microworlds_scraper import MicroworldsTwitterScraper
 from scraping.x.apidojo_scraper import ApiDojoTwitterScraper
@@ -15,6 +16,7 @@ DEFAULT_FACTORIES = {
     ScraperId.REDDIT_CUSTOM: RedditCustomScraper,
     ScraperId.REDDIT_JSON: RedditJsonScraper,
     ScraperId.REDDIT_MC: RedditMCScraper,
+    ScraperId.REDDIT_RSS: RedditRssScraper,
     ScraperId.X_MICROWORLDS: MicroworldsTwitterScraper,
     ScraperId.X_APIDOJO: ApiDojoTwitterScraper,
     ScraperId.X_QUACKER: QuackerUrlScraper,
